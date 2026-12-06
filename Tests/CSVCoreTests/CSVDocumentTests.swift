@@ -1,0 +1,236 @@
+import XCTest
+@testable import CSVCore
+
+final class CSVDocumentTests: XCTestCase {
+
+    // MARK: Helpers
+
+    private func document(
+        _ text: String, delimiter: UInt8? = nil, stride: Int = 32, chunk: Int = 4 << 20, maxCell: Int = .max
+    ) throws -> CSVDocument {
+        try document(Array(text.utf8), delimiter: delimiter, stride: stride, chunk: chunk, maxCell: maxCell)
+    }
+
+    private func document(
+        _ bytes: [UInt8], delimiter: UInt8? = nil, stride: Int = 32, chunk: Int = 4 << 20, maxCell: Int = .max
+    ) throws -> CSVDocument {
+        let doc = try CSVDocument(
+            source: CSVMemorySource(bytes), delimiter: delimiter, maxCellLength: maxCell,
+            checkpointStride: stride, indexChunkSize: chunk)
+        doc.buildIndex()
+        return doc
+    }
+
+    private func allRows(_ doc: CSVDocument) -> [[String]] {
+        doc.rows(0..<doc.indexStatus.rowCount)
+    }
+
+    // MARK: Parsing rules
+
+    func testQuotingAndLineBreaks() throws {
+        let csv = "name,note\r\n"
+            + "\"Smith, J\",\"said \"\"hi\"\"\"\r\n"
+            + "multi,\"line one\nline two\"\r\n"
+            + "\r\n"                      // blank line: skipped
+            + "\"\"\n"                    // single empty quoted field: skipped
+            + "cr,only\r"                 // bare CR ends a row
+            + "a\"b,\"x\"junk\n"          // quote inside a field is literal; text after a closing quote is dropped
+            + "short\n"                   // padded
+            + "1,2,3\n"                   // cut to the header's width
+            + "last,row"                  // no final line break
+        let doc = try document(csv)
+        XCTAssertEqual(doc.headers, ["name", "note"])
+        XCTAssertEqual(allRows(doc), [
+            ["Smith, J", "said \"hi\""],
+            ["multi", "line one\nline two"],
+            ["cr", "only"],
+            ["a\"b", "x"],
+            ["short", ""],
+            ["1", "2"],
+            ["last", "row"],
+        ])
+        XCTAssertTrue(doc.indexStatus.isComplete)
+    }
+
+    func testUnterminatedQuoteRunsToEndOfFile() throws {
+        let doc = try document("a,b\n1,\"open\n2,3\n")
+        XCTAssertEqual(allRows(doc), [["1", "open\n2,3\n"]])
+    }
+
+    func testEmptyAndHeaderOnlyFiles() throws {
+        let empty = try document("")
+        XCTAssertEqual(empty.headers, [])
+        XCTAssertEqual(empty.indexStatus.rowCount, 0)
+        XCTAssertEqual(allRows(empty), [])
+
+        let headerOnly = try document("a,b\n")
+        XCTAssertEqual(headerOnly.headers, ["a", "b"])
+        XCTAssertEqual(headerOnly.indexStatus.rowCount, 0)
+    }
+
+    // MARK: Chunk boundaries
+
+    /// Every split point must give the same rows: chunks of 1–7 bytes split quotes,
+    /// `""` escapes, CRLFs and multi-byte characters.
+    func testIndexingIsIndependentOfChunkSize() throws {
+        let csv = "h1,h2\r\n\"a\"\"b\",\"c\r\nd\"\r\nü€,😀\r\n\r\nx,y"
+        let expected = [["a\"b", "c\r\nd"], ["ü€", "😀"], ["x", "y"]]
+        for chunk in 1...7 {
+            for stride in 1...3 {
+                let doc = try document(csv, stride: stride, chunk: chunk)
+                XCTAssertEqual(allRows(doc), expected, "chunk \(chunk) stride \(stride)")
+            }
+        }
+        let bytes = Array(csv.utf8)
+        for chunk in 1...7 {
+            let ranges = CSVDocument.rowRanges(
+                in: CSVMemorySource(bytes), delimiter: 0x2C, from: 0, skip: 1, count: 10, chunkSize: chunk)
+            XCTAssertEqual(ranges.count, 3, "rowRanges chunk \(chunk)")
+            var seen: [[String]] = []
+            CSVDocument.forEachRow(in: CSVMemorySource(bytes), delimiter: 0x2C, from: 0, chunkSize: chunk) { n, _, b in
+                if n > 0 { seen.append(CSVDocument.fields(of: b, delimiter: 0x2C, maxLength: .max)) }
+                return true
+            }
+            XCTAssertEqual(seen, expected, "forEachRow chunk \(chunk)")
+        }
+    }
+
+    func testRandomAccessMatchesSequentialRead() throws {
+        var csv = "id,text\n"
+        for i in 0..<500 {
+            csv += i % 7 == 0 ? "\(i),\"multi\nline \(i)\"\n" : "\(i),plain \(i)\n"
+            if i % 50 == 0 { csv += "\n" }
+        }
+        let doc = try document(csv, stride: 16, chunk: 333)
+        let all = allRows(doc)
+        guard all.count == 500 else { return XCTFail("expected 500 rows, got \(all.count)") }
+        for start in [0, 1, 15, 16, 17, 255, 498, 499] {
+            for count in [1, 3, 40] {
+                let end = min(500, start + count)
+                XCTAssertEqual(doc.rows(start..<(start + count)), Array(all[start..<end]), "rows \(start)+\(count)")
+            }
+        }
+        XCTAssertEqual(doc.rows(600..<700), [])
+    }
+
+    func testPartialIndexServesOnlyIndexedRows() throws {
+        var csv = "a\n"
+        for i in 0..<100 { csv += "\(i)\n" }
+        let doc = try CSVDocument(source: CSVMemorySource(Array(csv.utf8)), checkpointStride: 4, indexChunkSize: 50)
+        doc.indexNextChunk()
+        let status = doc.indexStatus
+        XCTAssertFalse(status.isComplete)
+        XCTAssertGreaterThan(status.rowCount, 0)
+        XCTAssertLessThan(status.rowCount, 100)
+        XCTAssertEqual(doc.rows(0..<1000).count, status.rowCount)
+        doc.buildIndex()
+        XCTAssertEqual(doc.indexStatus.rowCount, 100)
+        XCTAssertEqual(doc.rows(99..<100), [["99"]])
+    }
+
+    // MARK: Encodings and delimiters
+
+    func testByteOrderMarksAndFallbackEncoding() throws {
+        let utf8BOM = try document([0xEF, 0xBB, 0xBF] + Array("a,b\n1,ü\n".utf8))
+        XCTAssertEqual(utf8BOM.headers, ["a", "b"])
+        XCTAssertEqual(allRows(utf8BOM), [["1", "ü"]])
+
+        let text = "a;b\n1;ü😀\n"
+        let le = try document([0xFF, 0xFE] + Array(text.data(using: .utf16LittleEndian)!))
+        XCTAssertEqual(le.headers, ["a", "b"])
+        XCTAssertEqual(allRows(le), [["1", "ü😀"]])
+        let be = try document([0xFE, 0xFF] + Array(text.data(using: .utf16BigEndian)!))
+        XCTAssertEqual(allRows(be), [["1", "ü😀"]])
+
+        // Windows-1252 bytes (é = 0xE9, € = 0x80) are not valid UTF-8; that field falls back.
+        let cp1252: [UInt8] = Array("name,price\ncaf".utf8) + [0xE9] + Array(",5 ".utf8) + [0x80] + Array("\nok,ü\n".utf8)
+        XCTAssertEqual(allRows(try document(cp1252)), [["café", "5 €"], ["ok", "ü"]])
+    }
+
+    func testDelimiterDetection() throws {
+        XCTAssertEqual(try document("a\tb\tc\n1\t2\t3\n").delimiter, 0x09)
+        XCTAssertEqual(try document("a;b\n\"1,5\";\"2,5\"\n").delimiter, 0x3B)
+        XCTAssertEqual(try document("a|b\n1|2\n").delimiter, 0x7C)
+        XCTAssertEqual(try document("\"x,y,z\";b\n").delimiter, 0x3B, "commas inside quotes do not count")
+        XCTAssertEqual(try document("single\n").delimiter, 0x2C)
+        XCTAssertEqual(try document("a;b\n1;2\n", delimiter: 0x2C).headers, ["a;b"], "a fixed delimiter skips detection")
+    }
+
+    func testLongCellsAreCutForDisplay() throws {
+        let long = String(repeating: "é", count: 50)
+        let doc = try document("a\n\(long)\n", maxCell: 10)
+        XCTAssertEqual(allRows(doc), [[String(repeating: "é", count: 10) + "…"]])
+    }
+
+    // MARK: Filter and sort
+
+    func testFilterAndSort() throws {
+        let csv = "name,value\nbeta,10\nAlpha,9\nGAMMA,x\nalpha,100\n\"de,lta\",\nÉclair,-1\n"
+        let doc = try document(csv)
+        func names(_ view: CSVRowView?) -> [String] { doc.rows(in: view!, 0..<100).map { $0[0] } }
+
+        XCTAssertEqual(names(doc.makeView(filter: "ALPHA", sortColumn: nil, ascending: true)), ["Alpha", "alpha"])
+        XCTAssertEqual(names(doc.makeView(filter: "a,1", sortColumn: nil, ascending: true)), [], "no match across fields")
+        // Numbers first, by value; then text ignoring case and accents; blanks last;
+        // ties keep file order.
+        XCTAssertEqual(
+            names(doc.makeView(filter: "", sortColumn: 1, ascending: true)),
+            ["Éclair", "Alpha", "beta", "alpha", "GAMMA", "de,lta"])
+        XCTAssertEqual(
+            names(doc.makeView(filter: "", sortColumn: 1, ascending: false)),
+            ["GAMMA", "alpha", "beta", "Alpha", "Éclair", "de,lta"])
+        XCTAssertEqual(names(doc.makeView(filter: "ÉCL", sortColumn: nil, ascending: true)), ["Éclair"], "non-ASCII filter")
+
+        // Non-ASCII filters find upper/lower case, decomposed and Windows-1252 spellings.
+        let mixed: [UInt8] = Array("name\nMÜLLER\nmüller\nmu\u{308}ller\nmuller\n".utf8) + Array("m".utf8) + [0xFC] + Array("ller\n".utf8)
+        let mixedDoc = try document(mixed)
+        XCTAssertEqual(mixedDoc.makeView(filter: "Mü", sortColumn: nil, ascending: true)!.rowIDs, [0, 1, 2, 4])
+        XCTAssertEqual(
+            names(doc.makeView(filter: "", sortColumn: 0, ascending: false)),
+            ["GAMMA", "Éclair", "de,lta", "beta", "Alpha", "alpha"])
+        let limited = doc.makeView(filter: "", sortColumn: 0, ascending: true, limit: 2)!
+        XCTAssertEqual(limited.rowIDs, [1, 0])
+        XCTAssertNil(doc.makeView(filter: "a", sortColumn: nil, ascending: true, isCancelled: { true }))
+    }
+
+    // MARK: Agreement with the original parser
+
+    /// On LF-only input the new parser must agree with the original String-based one.
+    /// (On CRLF input the original treats "\r\n" as one Character and merges rows.)
+    func testAgreesWithLegacyParserOnRandomInput() throws {
+        var rng = SplitMix64(seed: 42)
+        let pieces = ["a", "b", "1", "2.5", " ", ",", ";", "\"", "\"\"", "\n", "ü", "€", "😀", "x\"y", ""]
+        for round in 0..<300 {
+            var csv = ""
+            for _ in 0..<(1 + Int(rng.next() % 6)) {
+                var fields: [String] = []
+                for _ in 0..<(1 + Int(rng.next() % 4)) {
+                    var f = ""
+                    for _ in 0..<Int(rng.next() % 4) { f += pieces[Int(rng.next() % UInt64(pieces.count))] }
+                    let quote = rng.next() % 2 == 0
+                    fields.append(quote ? "\"" + f.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : f)
+                }
+                csv += fields.joined(separator: ",") + (rng.next() % 5 == 0 ? "\n\n" : "\n")
+            }
+            if rng.next() % 3 == 0 { csv.removeLast() }
+
+            let legacy = LegacyCSVParser.parse(csv, delimiter: ",")
+            let doc = try document(csv, delimiter: 0x2C, stride: 2, chunk: 1 + Int(rng.next() % 9))
+            XCTAssertEqual(doc.headers, legacy.headers, "round \(round): \(csv.debugDescription)")
+            XCTAssertEqual(allRows(doc), legacy.rows, "round \(round): \(csv.debugDescription)")
+        }
+    }
+}
+
+/// Small deterministic random number generator for reproducible tests.
+struct SplitMix64 {
+    var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}
