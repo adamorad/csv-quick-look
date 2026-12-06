@@ -58,6 +58,8 @@ targets:
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PreviewViewController
           NSExtensionAttributes:
             QLSupportedContentTypes:
+              - public.comma-separated-values-text
+              - public.tab-separated-values-text
               - com.apple.csv
               - public.tab-separated-values
               - public.comma-separated-values

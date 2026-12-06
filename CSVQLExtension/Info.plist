@@ -28,6 +28,8 @@
 			<false/>
 			<key>QLSupportedContentTypes</key>
 			<array>
+				<string>public.comma-separated-values-text</string>
+				<string>public.tab-separated-values-text</string>
 				<string>com.apple.csv</string>
 				<string>public.tab-separated-values</string>
 				<string>public.comma-separated-values</string>
