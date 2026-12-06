@@ -47,8 +47,8 @@ targets:
           - Resources/**
           - "**/*.entitlements"
       - path: Shared
-    resources:
       - path: CSVQLExtension/Resources
+        buildPhase: resources
     info:
       path: CSVQLExtension/Info.plist
       properties:

@@ -3,6 +3,12 @@
 All notable changes to CSV Quick Look are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Fixed
+- The preview page (`preview.html`, `table.js`, `style.css`) is now bundled in the extension: `project.yml` listed it under a `resources:` key that XcodeGen ignores, so the generated project built an extension without it and the preview stayed blank
+- The extension has the `com.apple.security.network.client` entitlement, without which WebKit's helper processes fail to start in the sandboxed extension and nothing is drawn
+
 ## [1.0.2] – 2026-06-03
 
 ### Fixed

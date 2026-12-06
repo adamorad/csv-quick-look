@@ -8,11 +8,14 @@
 
 /* Begin PBXBuildFile section */
 		054F533DCA828F97B01605BA /* PreviewViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 904609806B2CCB78145F6229 /* PreviewViewController.swift */; };
+		258C549E57749D3833179182 /* preview.html in Resources */ = {isa = PBXBuildFile; fileRef = 422132EA9AC2827EBDB9AB5F /* preview.html */; };
+		3144E726BEB79CF14B9533E8 /* style.css in Resources */ = {isa = PBXBuildFile; fileRef = BA967C22091B008CE1A3F8D4 /* style.css */; };
 		38E86F652B0FC92B8C67DF77 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DDBF8A210B24F9FD6C9F1EB /* ContentView.swift */; };
 		6CD3325E477E237E0DC68468 /* CSVParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7CECCC5E72FA53BC38D439 /* CSVParser.swift */; };
 		75731DCD137E6A764E509372 /* CSVQLExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = EECE64AFCAF3568BBD02C025 /* CSVQLExtension.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		7792B1B70013ED33C3496DB8 /* CSVParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7CECCC5E72FA53BC38D439 /* CSVParser.swift */; };
 		BDB2478B3C4B81FCAC045BBC /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70477E310E7BB704778B9067 /* App.swift */; };
+		F558B8892C84A1B04EA3FA9B /* table.js in Resources */ = {isa = PBXBuildFile; fileRef = BA30E2E1CA8DFE1DA9AD6915 /* table.js */; };
 		F91175AF08EAEB7DEBB66447 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 66D8377C766B799FB4500E30 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
@@ -42,12 +45,15 @@
 
 /* Begin PBXFileReference section */
 		2DDBF8A210B24F9FD6C9F1EB /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		422132EA9AC2827EBDB9AB5F /* preview.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = preview.html; sourceTree = "<group>"; };
 		5383B1621AC9373DFFB3D664 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		66D8377C766B799FB4500E30 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		70477E310E7BB704778B9067 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
 		811005502F667610332C7963 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		8E16FB88D7474D0EF7759026 /* CSVQuickLook.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = CSVQuickLook.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		904609806B2CCB78145F6229 /* PreviewViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewViewController.swift; sourceTree = "<group>"; };
+		BA30E2E1CA8DFE1DA9AD6915 /* table.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = table.js; sourceTree = "<group>"; };
+		BA967C22091B008CE1A3F8D4 /* style.css */ = {isa = PBXFileReference; lastKnownFileType = text.css; path = style.css; sourceTree = "<group>"; };
 		BD7CECCC5E72FA53BC38D439 /* CSVParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CSVParser.swift; sourceTree = "<group>"; };
 		EECE64AFCAF3568BBD02C025 /* CSVQLExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = CSVQLExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -58,6 +64,7 @@
 			children = (
 				5383B1621AC9373DFFB3D664 /* Info.plist */,
 				904609806B2CCB78145F6229 /* PreviewViewController.swift */,
+				3E7FFC2D1B4AD1C90C373C3A /* Resources */,
 			);
 			path = CSVQLExtension;
 			sourceTree = "<group>";
@@ -68,6 +75,16 @@
 				BD7CECCC5E72FA53BC38D439 /* CSVParser.swift */,
 			);
 			path = Shared;
+			sourceTree = "<group>";
+		};
+		3E7FFC2D1B4AD1C90C373C3A /* Resources */ = {
+			isa = PBXGroup;
+			children = (
+				422132EA9AC2827EBDB9AB5F /* preview.html */,
+				BA967C22091B008CE1A3F8D4 /* style.css */,
+				BA30E2E1CA8DFE1DA9AD6915 /* table.js */,
+			);
+			path = Resources;
 			sourceTree = "<group>";
 		};
 		93EA597FA338AED5D638D173 /* Products */ = {
@@ -108,6 +125,7 @@
 			buildConfigurationList = 969D27CF731EB25E1F494F0B /* Build configuration list for PBXNativeTarget "CSVQLExtension" */;
 			buildPhases = (
 				F35D541471C0F899518D6B07 /* Sources */,
+				EDC226D3861002441842B94A /* Resources */,
 			);
 			buildRules = (
 			);
@@ -177,6 +195,16 @@
 			buildActionMask = 2147483647;
 			files = (
 				F91175AF08EAEB7DEBB66447 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		EDC226D3861002441842B94A /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				258C549E57749D3833179182 /* preview.html in Resources */,
+				3144E726BEB79CF14B9533E8 /* style.css in Resources */,
+				F558B8892C84A1B04EA3FA9B /* table.js in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
