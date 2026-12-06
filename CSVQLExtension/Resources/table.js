@@ -1,50 +1,121 @@
 'use strict';
 
+// The table shows rows from a "view": view 0 is the file in its own order; other views
+// are filtered and/or sorted row lists built natively by Swift. Rows are fetched from
+// Swift a page at a time as they scroll into sight and kept in a small cache.
+
 // ─── State ──────────────────────────────────────────────────────
-var allRows = [];          // original rows (arrays of strings)
-var filteredRows = [];     // rows after search filter
+var ROW_H = 28;              // px; must match CSS --row-height
+var HEADER_H = 32;           // px; must match CSS --header-height
+var BUFFER_ROWS = 10;        // rows rendered above and below the visible ones
+var MAX_SCROLL_PX = 8000000; // stay well under WebKit's element height limit
+var CACHE_PAGES = 40;
+var MAX_TEXT = 300;          // characters drawn per cell; the tooltip shows the rest
+
+var colCount = 0;
+var pageSize = 200;
+var maxRows = 100000;
+var fileRows = 0;            // data rows indexed so far (all of them once complete)
+var indexComplete = false;
+var indexFraction = 0;
+
+var viewId = 0;              // 0 = file order
+var viewCount = 0;           // rows in the current non-zero view
 var sortColIndex = -1;
 var sortAsc = true;
-var totalFileRows = 0;     // total rows in file (may exceed displayed rows)
-var ROW_H = 28;            // px — must match CSS --row-height
-var WINDOW = 60;           // rendered rows in DOM at once
-var scrollTop = 0;
-var startIdx = 0;          // first rendered row index in filteredRows
+var filterText = '';
+var queryBusy = '';          // '', 'Filtering…' or 'Sorting…'
+var querySeq = 0;
+
+var cache = new Map();       // "view:page" -> { rows, ids }, in least-recently-used order
+var inFlight = new Set();
+var renderKey = '';
+var rafPending = false;
 var searchTimer = null;
-var colCount = 0;
+var paintedReported = false;
 
-// ─── Entry point (called by Swift after page load) ───────────────
-function initTable(headers, rows, totalRows, isDark, fileName) {
+// ─── Entry points called by Swift ─────────────────────────────────
+function initTable(cfg) {
   document.body.classList.remove('theme-light', 'theme-dark');
-  document.body.classList.add(isDark ? 'theme-dark' : 'theme-light');
+  document.body.classList.add(cfg.isDark ? 'theme-dark' : 'theme-light');
+  document.getElementById('file-name').textContent = cfg.fileName;
 
-  allRows = rows;
-  filteredRows = rows;
-  totalFileRows = totalRows;
-  colCount = headers.length;
+  colCount = cfg.headers.length;
+  pageSize = cfg.pageSize;
+  maxRows = cfg.maxRows;
+  applyStatus(cfg.status);
+  storePage(0, 0, cfg.rows, null, fileRows);
 
-  document.getElementById('file-name').textContent = fileName;
-
-  buildHeader(headers);
-  updateStatus();
-  renderWindow(0);
+  buildHeader(cfg.headers);
 
   var container = document.getElementById('table-container');
-  container.addEventListener('scroll', onScroll, { passive: true });
+  container.addEventListener('scroll', scheduleRender, { passive: true });
+  window.addEventListener('resize', scheduleRender);
+  document.getElementById('csv-tbody').addEventListener('mouseover', onCellHover);
 
   var searchInput = document.getElementById('search-input');
   searchInput.addEventListener('input', onSearchInput);
   searchInput.addEventListener('keydown', function(e) {
-    if (e.key === 'Escape') { searchInput.value = ''; applyFilter(''); }
+    if (e.key === 'Escape') { searchInput.value = ''; setFilter(''); }
   });
 
-  if (totalFileRows > rows.length) {
-    var notice = document.getElementById('truncation-notice');
-    if (notice) {
-      notice.textContent = 'Showing first ' + fmt(rows.length) + ' of ' + fmt(totalFileRows) + ' rows';
-      notice.style.display = 'block';
-    }
-  }
+  render();
+  updateStatus();
+}
+
+function csvIndexProgress(status) {
+  var before = rowCount();
+  applyStatus(status);
+  if (viewId === 0 && rowCount() !== before) render();
+  updateStatus();
+}
+
+function applyStatus(status) {
+  fileRows = status.rowCount;
+  indexComplete = status.complete;
+  indexFraction = status.fraction;
+}
+
+// ─── Row source ─────────────────────────────────────────────────
+function rowCount() {
+  return viewId === 0 ? Math.min(fileRows, maxRows) : viewCount;
+}
+
+function cacheKey(view, page) { return view + ':' + page; }
+
+function storePage(view, page, rows, ids, fetchedAt) {
+  var key = cacheKey(view, page);
+  cache.delete(key);
+  cache.set(key, { rows: rows, ids: ids, fetchedAt: fetchedAt });
+  while (cache.size > CACHE_PAGES) cache.delete(cache.keys().next().value);
+}
+
+// Returns { cells, number } for row `i` of the current view, or null if not loaded yet.
+function getRow(i) {
+  var page = Math.floor(i / pageSize);
+  var entry = cache.get(cacheKey(viewId, page));
+  if (!entry) return null;
+  var k = i - page * pageSize;
+  if (k >= entry.rows.length) return null; // page fetched while the index was shorter
+  return { cells: entry.rows[k], number: entry.ids ? entry.ids[k] + 1 : i + 1 };
+}
+
+function requestPage(page) {
+  var view = viewId;
+  var key = cacheKey(view, page);
+  if (inFlight.has(key)) return;
+  inFlight.add(key);
+  var knownRows = fileRows;
+  window.webkit.messageHandlers.csv.postMessage({
+    op: 'rows', view: view, start: page * pageSize, count: pageSize
+  }).then(function(reply) {
+    inFlight.delete(key);
+    if (!reply || reply.stale) return;
+    storePage(reply.view, page, reply.rows, reply.ids || null, knownRows);
+    if (reply.view === viewId) render();
+  }, function() {
+    inFlight.delete(key);
+  });
 }
 
 // ─── Header ─────────────────────────────────────────────────────
@@ -52,7 +123,6 @@ function buildHeader(headers) {
   var thead = document.getElementById('csv-thead');
   var tr = document.createElement('tr');
 
-  // Row number column
   var th0 = document.createElement('th');
   th0.className = 'row-num-col';
   th0.textContent = '#';
@@ -63,151 +133,195 @@ function buildHeader(headers) {
     th.textContent = h || ('Column ' + (i + 1));
     th.title = h;
     th.dataset.col = i;
-    th.addEventListener('click', function() { sortBy(i, th); });
+    th.addEventListener('click', function() { sortBy(i); });
     tr.appendChild(th);
   });
 
   thead.appendChild(tr);
 }
 
-// ─── Virtual scroll ──────────────────────────────────────────────
-function totalHeight() {
-  return filteredRows.length * ROW_H;
+function updateSortIndicators() {
+  document.querySelectorAll('#csv-thead th').forEach(function(th) {
+    th.classList.remove('sort-asc', 'sort-desc');
+    if (th.dataset.col !== undefined && Number(th.dataset.col) === sortColIndex) {
+      th.classList.add(sortAsc ? 'sort-asc' : 'sort-desc');
+    }
+  });
 }
 
-function renderWindow(newStart) {
-  newStart = Math.max(0, Math.min(newStart, Math.max(0, filteredRows.length - WINDOW)));
-  startIdx = newStart;
+// ─── Virtual scroll ──────────────────────────────────────────────
+// The scrollable height is capped at MAX_SCROLL_PX. Beyond that, scroll positions are
+// mapped proportionally onto rows, so the last row can always be reached.
+function scheduleRender() {
+  if (rafPending) return;
+  rafPending = true;
+  requestAnimationFrame(function() { rafPending = false; render(); });
+}
 
-  var endIdx = Math.min(startIdx + WINDOW, filteredRows.length);
-  var tbody = document.getElementById('csv-tbody');
+function render() {
+  var container = document.getElementById('table-container');
+  var n = rowCount();
+  var fullHeight = n * ROW_H;
+  var height = Math.min(fullHeight, MAX_SCROLL_PX);
+  var viewport = Math.max(0, container.clientHeight - HEADER_H);
+  var s = container.scrollTop;
 
-  // Top spacer
-  document.getElementById('top-spacer').style.height = (startIdx * ROW_H) + 'px';
-  // Bottom spacer
-  var remaining = filteredRows.length - endIdx;
-  document.getElementById('bottom-spacer').style.height = (remaining * ROW_H) + 'px';
+  // Position within the full (unscaled) table that is at the top of the viewport.
+  var p = s;
+  if (fullHeight > height) {
+    var maxScroll = height - viewport;
+    var fullMax = fullHeight - viewport;
+    p = maxScroll > 0 ? Math.min(fullMax, s * fullMax / maxScroll) : 0;
+  }
+  var first = Math.min(Math.floor(p / ROW_H), Math.max(0, n - 1));
+  var sub = p - first * ROW_H;
+  var visible = Math.ceil(viewport / ROW_H) + 1;
+  var start = Math.max(0, first - BUFFER_ROWS);
+  var end = Math.min(n, first + visible + BUFFER_ROWS);
 
-  // Build rows
+  var top = Math.max(0, s - sub - (first - start) * ROW_H);
+  var bottom = Math.max(0, height - top - (end - start) * ROW_H);
+  document.getElementById('top-spacer').style.height = top + 'px';
+  document.getElementById('bottom-spacer').style.height = bottom + 'px';
+
+  // Fetch any pages this window needs.
+  var missing = false;
+  for (var pg = Math.floor(start / pageSize); pg * pageSize < end; pg++) {
+    var entry = cache.get(cacheKey(viewId, pg));
+    if (entry) {
+      storePage(viewId, pg, entry.rows, entry.ids, entry.fetchedAt); // mark as recently used
+      // A page fetched while the index was shorter may lack rows indexed since.
+      if (entry.rows.length < Math.min(pageSize, n - pg * pageSize)) {
+        missing = true;
+        if (viewId === 0 && fileRows > entry.fetchedAt) requestPage(pg);
+      }
+    } else {
+      missing = true;
+      requestPage(pg);
+    }
+  }
+
+  var key = viewId + ':' + start + ':' + end + ':' + missing;
+  if (key === renderKey && !missing) return;
+  renderKey = key;
+
   var html = '';
-  for (var i = startIdx; i < endIdx; i++) {
-    var row = filteredRows[i];
-    html += '<tr>';
-    // Row number
-    html += '<td class="row-num-col">' + (i + 1) + '</td>';
+  for (var i = start; i < end; i++) {
+    var row = getRow(i);
+    if (!row) {
+      html += '<tr class="loading"><td class="row-num-col"></td>';
+      for (var c = 0; c < colCount; c++) html += '<td></td>';
+      html += '</tr>';
+      continue;
+    }
+    html += '<tr data-row="' + i + '"><td class="row-num-col">' + row.number + '</td>';
     for (var j = 0; j < colCount; j++) {
-      var cell = row[j] !== undefined ? escapeHtml(row[j]) : '';
-      html += '<td title="' + cell + '">' + cell + '</td>';
+      var cell = row.cells[j] || '';
+      if (cell.length > MAX_TEXT) cell = cell.slice(0, MAX_TEXT) + '…';
+      html += '<td>' + escapeHtml(cell) + '</td>';
     }
     html += '</tr>';
   }
-  tbody.innerHTML = html;
+  document.getElementById('csv-tbody').innerHTML = html;
+  showEmptyMessage(n === 0 && !queryBusy && (viewId !== 0 || indexComplete));
+
+  if (!paintedReported && n > 0 && !missing) {
+    paintedReported = true;
+    window.webkit.messageHandlers.csv.postMessage({ op: 'painted' });
+  }
 }
 
-function onScroll() {
-  var container = document.getElementById('table-container');
-  var newScrollTop = container.scrollTop;
-  scrollTop = newScrollTop;
-  var newStart = Math.floor(scrollTop / ROW_H) - 10;
-  renderWindow(newStart);
+// Tooltips are set on demand so long cells are not copied into the DOM on every scroll.
+function onCellHover(e) {
+  var td = e.target.closest('td');
+  if (!td || td.title || td.classList.contains('row-num-col')) return;
+  var tr = td.parentElement;
+  if (!tr.dataset.row) return;
+  var row = getRow(Number(tr.dataset.row));
+  var col = td.cellIndex - 1;
+  if (row && col >= 0 && row.cells[col]) td.title = row.cells[col];
 }
 
-// ─── Sort ────────────────────────────────────────────────────────
-function sortBy(colIndex, thEl) {
-  // Toggle direction
+function showEmptyMessage(show) {
+  var el = document.getElementById('empty-message');
+  if (show && !el) {
+    el = document.createElement('div');
+    el.id = 'empty-message';
+    el.textContent = filterText ? 'No matching rows' : 'No rows';
+    document.body.appendChild(el);
+  } else if (!show && el) {
+    el.remove();
+  }
+}
+
+// ─── Sort / filter (run natively over the whole file) ────────────
+function sortBy(colIndex) {
   if (sortColIndex === colIndex) {
     sortAsc = !sortAsc;
   } else {
     sortColIndex = colIndex;
     sortAsc = true;
   }
-
-  // Clear all sort classes
-  var headers = document.querySelectorAll('#csv-thead th');
-  headers.forEach(function(th) { th.classList.remove('sort-asc', 'sort-desc'); });
-  thEl.classList.add(sortAsc ? 'sort-asc' : 'sort-desc');
-
-  var col = colIndex;
-  var asc = sortAsc;
-
-  filteredRows.sort(function(a, b) {
-    var va = a[col] || '';
-    var vb = b[col] || '';
-
-    // Numeric sort if both parse as numbers
-    var na = parseFloat(va);
-    var nb = parseFloat(vb);
-    if (!isNaN(na) && !isNaN(nb) && va.trim() !== '' && vb.trim() !== '') {
-      return asc ? na - nb : nb - na;
-    }
-
-    // String sort
-    var cmp = va.localeCompare(vb, undefined, { sensitivity: 'base', numeric: true });
-    return asc ? cmp : -cmp;
-  });
-
-  // Reset scroll
-  document.getElementById('table-container').scrollTop = 0;
-  scrollTop = 0;
-  renderWindow(0);
-  updateStatus();
+  updateSortIndicators();
+  runQuery('Sorting…');
 }
 
-// ─── Search / filter ─────────────────────────────────────────────
 function onSearchInput(e) {
   clearTimeout(searchTimer);
   var q = e.target.value;
-  searchTimer = setTimeout(function() { applyFilter(q); }, 150);
+  searchTimer = setTimeout(function() { setFilter(q); }, 200);
 }
 
-function applyFilter(query) {
+function setFilter(query) {
   document.getElementById('search-input').value = query;
+  if (query.trim() === filterText.trim()) return;
+  filterText = query;
+  runQuery('Filtering…');
+}
 
-  if (!query.trim()) {
-    filteredRows = allRows;
-  } else {
-    var q = query.toLowerCase();
-    filteredRows = allRows.filter(function(row) {
-      return row.some(function(cell) { return cell.toLowerCase().includes(q); });
-    });
-  }
-
-  // Re-sort if active sort
-  if (sortColIndex >= 0) {
-    var col = sortColIndex;
-    var asc = sortAsc;
-    filteredRows.sort(function(a, b) {
-      var va = a[col] || '';
-      var vb = b[col] || '';
-      var na = parseFloat(va), nb = parseFloat(vb);
-      if (!isNaN(na) && !isNaN(nb) && va.trim() && vb.trim()) return asc ? na - nb : nb - na;
-      var cmp = va.localeCompare(vb, undefined, { sensitivity: 'base', numeric: true });
-      return asc ? cmp : -cmp;
-    });
-  }
-
-  document.getElementById('table-container').scrollTop = 0;
-  scrollTop = 0;
-  renderWindow(0);
+function runQuery(label) {
+  var seq = ++querySeq;
+  queryBusy = label;
   updateStatus();
+  window.webkit.messageHandlers.csv.postMessage({
+    op: 'query', filter: filterText, sortColumn: sortColIndex, ascending: sortAsc
+  }).then(function(reply) {
+    if (seq !== querySeq || !reply || reply.cancelled) return;
+    queryBusy = '';
+    viewId = reply.view;
+    viewCount = reply.count || 0;
+    renderKey = '';
+    document.getElementById('table-container').scrollTop = 0;
+    render();
+    updateStatus();
+  }, function() {
+    if (seq === querySeq) { queryBusy = ''; updateStatus(); }
+  });
 }
 
 // ─── Status bar ──────────────────────────────────────────────────
 function updateStatus() {
   var el = document.getElementById('status-text');
-  if (!el) return;
-  var showing = filteredRows.length;
-  var total = allRows.length;
-  var cols = colCount;
   var parts = [];
-
-  if (showing < total) {
-    parts.push(fmt(showing) + ' of ' + fmt(total) + ' rows');
+  if (queryBusy) {
+    parts.push(queryBusy);
+  } else if (viewId !== 0 && filterText.trim()) {
+    parts.push(fmt(viewCount) + ' of ' + fmt(Math.min(fileRows, maxRows)) + (indexComplete ? '' : '+') + ' rows');
   } else {
-    parts.push(fmt(total) + ' row' + (total !== 1 ? 's' : ''));
+    var n = Math.min(fileRows, maxRows);
+    parts.push(fmt(n) + (indexComplete ? '' : '+') + ' row' + (n !== 1 ? 's' : ''));
   }
-  parts.push(cols + ' col' + (cols !== 1 ? 's' : ''));
+  if (!indexComplete) parts.push('reading ' + Math.floor(indexFraction * 100) + '%');
+  parts.push(colCount + ' col' + (colCount !== 1 ? 's' : ''));
   el.textContent = parts.join(' · ');
+
+  var notice = document.getElementById('truncation-notice');
+  if (fileRows > maxRows) {
+    notice.textContent = 'Showing first ' + fmt(maxRows) + ' of ' + fmt(fileRows) + (indexComplete ? '' : '+') + ' rows';
+    notice.style.display = 'block';
+  } else {
+    notice.style.display = 'none';
+  }
 }
 
 // ─── Utilities ───────────────────────────────────────────────────

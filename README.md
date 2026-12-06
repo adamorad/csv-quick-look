@@ -19,9 +19,9 @@ macOS ships with a plain-text preview for `.csv` files. CSV Quick Look replaces 
 ## Features
 
 - **Instant preview** — press Space on any `.csv` or `.tsv` file in Finder
-- **Virtual scroll** — only visible rows are in the DOM; handles 500k+ row files smoothly
-- **Column sort** — click any header to sort ascending/descending (numeric-aware)
-- **Row filter** — live search across all columns, Escape to clear
+- **Fast on large files** — the first rows appear at once; the rest of the file is read in the background and fetched as you scroll, so files of hundreds of MB open instantly
+- **Column sort** — click any header to sort ascending/descending (numeric-aware, blanks last)
+- **Row filter** — live search across all columns, Escape to clear; sort and filter run natively over the whole file
 
   ![filter + sort](screenshots/preview-filter.png)
 
@@ -96,23 +96,25 @@ Launch **CSV Quick Look.app** at any time to adjust:
 | Setting | Default | Description |
 |---|---|---|
 | Auto-detect delimiter | On | Detects comma, tab, semicolon, or pipe. When off, comma is used. |
-| Max rows to display | 100,000 | Upper limit for the preview. Higher values use more memory. |
+| Max rows to display | 100,000 | Upper limit for the preview: rows beyond it are not shown, sorted or filtered. Large files open quickly whatever the value. |
 
 ## How it works
 
 The extension is a standard `QLPreviewingController` backed by a `WKWebView`:
 
-1. **Swift** reads the file, detects encoding and delimiter, parses the CSV on a background thread.
-2. It loads a local `preview.html` into the web view.
-3. Once the page is ready, it calls `initTable(headers, rows, …)` via JS injection.
-4. **JavaScript** builds a virtual-scroll table — only rows in the viewport touch the DOM.
+1. **Swift** opens the file without loading it, detects the delimiter, and parses the header and the first page of rows.
+2. It loads a local `preview.html` into the web view and passes those rows to `initTable(…)`.
+3. Meanwhile it indexes the rest of the file in the background: a quote-aware byte scan that records where every 32nd row starts, without decoding any fields. Progress is pushed to the page as the row count grows.
+4. **JavaScript** draws a virtual-scroll table and asks Swift for pages of rows as they scroll into view (`window.webkit.messageHandlers.csv`); Swift reads each page from the nearest recorded row position.
+5. Sorting and filtering run in Swift over the whole file; the page then reads from the resulting row list in the same way.
 
 ## Project structure
 
 ```
 csv-quick-look/
 ├── Shared/
-│   └── CSVParser.swift               # Encoding detection, delimiter sniff, RFC 4180 parser
+│   ├── CSVScanner.swift              # Byte-level row scanner, field parser, encoding and delimiter detection
+│   └── CSVDocument.swift             # Lazily read file: row index, paged reads, filter and sort
 ├── CSVQuickLook/
 │   ├── App.swift                     # SwiftUI app entry point
 │   └── ContentView.swift             # Settings UI
@@ -122,12 +124,16 @@ csv-quick-look/
 │       ├── preview.html              # Page shell
 │       ├── style.css                 # Light + dark themes
 │       └── table.js                  # Virtual scroll, sort, filter
+├── Tests/CSVCoreTests/               # Parser and document tests (`swift test`)
+├── Package.swift                     # Builds Shared/ on its own for the tests
 └── project.yml                       # XcodeGen spec
 ```
 
 ## Contributing
 
 Pull requests are welcome. Open an issue first for significant changes.
+
+Run the parser tests with `swift test`. After adding or removing source files, regenerate the Xcode project with `xcodegen generate`.
 
 The JS/CSS frontend can be iterated without rebuilding the Swift target — edit the files in `CSVQLExtension/Resources/` and reload the QuickLook preview.
 

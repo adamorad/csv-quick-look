@@ -5,9 +5,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- Large files open almost instantly: the preview reads only the first rows, then indexes the rest of the file in the background and fetches rows as you scroll, instead of loading and parsing the whole file first. Opening a 205 MB file previously took several seconds of parsing alone; under Quick Look the first rows are now drawn about 0.25 s after the preview opens
+- Sorting and filtering run natively over all rows (up to the max-rows setting) instead of in JavaScript; blank cells sort last
+- Very long cells are shortened in the table; hover a cell to see up to 2,000 characters
+
 ### Fixed
 - The preview page (`preview.html`, `table.js`, `style.css`) is now bundled in the extension: `project.yml` listed it under a `resources:` key that XcodeGen ignores, so the generated project built an extension without it and the preview stayed blank
 - The extension has the `com.apple.security.network.client` entitlement, without which WebKit's helper processes fail to start in the sandboxed extension and nothing is drawn
+- The extension also declares the content types macOS assigns to `.csv` and `.tsv` files (`public.comma-separated-values-text`, `public.tab-separated-values-text`); the identifiers it listed before do not resolve to declared types on current macOS
+- Files with Windows (CRLF) line endings are split into rows correctly
 
 ## [1.0.2] – 2026-06-03
 

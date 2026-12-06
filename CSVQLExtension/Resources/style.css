@@ -142,6 +142,7 @@ html, body {
   overflow: auto;
   background: var(--bg);
   will-change: transform;
+  overflow-anchor: none; /* spacer heights change while scrolling; don't let the engine adjust scrollTop */
 }
 
 #table-container::-webkit-scrollbar {
@@ -266,6 +267,12 @@ html, body {
 }
 
 #csv-tbody td:last-child { border-right: none; }
+
+/* Rows whose data is still being fetched */
+#csv-tbody tr.loading td { color: transparent; }
+#csv-tbody tr.loading td:not(.row-num-col) {
+  background: color-mix(in srgb, var(--bg-row-odd) 85%, var(--text-dim) 15%);
+}
 
 /* ─── Spacers for virtual scroll ──────────────────────────────── */
 #top-spacer, #bottom-spacer {

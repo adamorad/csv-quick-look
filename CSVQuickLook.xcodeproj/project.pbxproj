@@ -12,9 +12,7 @@
 		3144E726BEB79CF14B9533E8 /* style.css in Resources */ = {isa = PBXBuildFile; fileRef = BA967C22091B008CE1A3F8D4 /* style.css */; };
 		3788B44225C154C2C381CC21 /* CSVScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7E323B51CBC38DA269BE644 /* CSVScanner.swift */; };
 		38E86F652B0FC92B8C67DF77 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DDBF8A210B24F9FD6C9F1EB /* ContentView.swift */; };
-		6CD3325E477E237E0DC68468 /* CSVParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7CECCC5E72FA53BC38D439 /* CSVParser.swift */; };
 		75731DCD137E6A764E509372 /* CSVQLExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = EECE64AFCAF3568BBD02C025 /* CSVQLExtension.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
-		7792B1B70013ED33C3496DB8 /* CSVParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = BD7CECCC5E72FA53BC38D439 /* CSVParser.swift */; };
 		987B0ED40BC2872EB0040F9D /* CSVDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = 254DB186C9660189C7B8FF08 /* CSVDocument.swift */; };
 		9F318925C6BA8E12B8BA501A /* CSVScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7E323B51CBC38DA269BE644 /* CSVScanner.swift */; };
 		BDB2478B3C4B81FCAC045BBC /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = 70477E310E7BB704778B9067 /* App.swift */; };
@@ -59,7 +57,6 @@
 		904609806B2CCB78145F6229 /* PreviewViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewViewController.swift; sourceTree = "<group>"; };
 		BA30E2E1CA8DFE1DA9AD6915 /* table.js */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = table.js; sourceTree = "<group>"; };
 		BA967C22091B008CE1A3F8D4 /* style.css */ = {isa = PBXFileReference; lastKnownFileType = text.css; path = style.css; sourceTree = "<group>"; };
-		BD7CECCC5E72FA53BC38D439 /* CSVParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CSVParser.swift; sourceTree = "<group>"; };
 		E7E323B51CBC38DA269BE644 /* CSVScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CSVScanner.swift; sourceTree = "<group>"; };
 		EECE64AFCAF3568BBD02C025 /* CSVQLExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = CSVQLExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
@@ -79,7 +76,6 @@
 			isa = PBXGroup;
 			children = (
 				254DB186C9660189C7B8FF08 /* CSVDocument.swift */,
-				BD7CECCC5E72FA53BC38D439 /* CSVParser.swift */,
 				E7E323B51CBC38DA269BE644 /* CSVScanner.swift */,
 			);
 			path = Shared;
@@ -225,7 +221,6 @@
 			files = (
 				BDB2478B3C4B81FCAC045BBC /* App.swift in Sources */,
 				E518B6497BA0BB752EE55511 /* CSVDocument.swift in Sources */,
-				6CD3325E477E237E0DC68468 /* CSVParser.swift in Sources */,
 				9F318925C6BA8E12B8BA501A /* CSVScanner.swift in Sources */,
 				38E86F652B0FC92B8C67DF77 /* ContentView.swift in Sources */,
 			);
@@ -236,7 +231,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				987B0ED40BC2872EB0040F9D /* CSVDocument.swift in Sources */,
-				7792B1B70013ED33C3496DB8 /* CSVParser.swift in Sources */,
 				3788B44225C154C2C381CC21 /* CSVScanner.swift in Sources */,
 				054F533DCA828F97B01605BA /* PreviewViewController.swift in Sources */,
 			);
