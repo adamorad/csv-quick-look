@@ -274,7 +274,6 @@ html, body {
   background: color-mix(in srgb, var(--bg-row-odd) 85%, var(--text-dim) 15%);
 }
 
-#csv-tbody tr.unavailable td:not(.row-num-col) { color: var(--text-dim); font-style: italic; }
 
 /* ─── Spacers for virtual scroll ──────────────────────────────── */
 #top-spacer, #bottom-spacer {
@@ -308,4 +307,12 @@ html, body {
   border-radius: var(--radius);
   z-index: 20;
   pointer-events: none;
+}
+
+/* ─── File changed while open ─────────────────────────────────── */
+#changed-message {
+  margin: 48px auto;
+  max-width: 420px;
+  text-align: center;
+  color: var(--text-dim);
 }

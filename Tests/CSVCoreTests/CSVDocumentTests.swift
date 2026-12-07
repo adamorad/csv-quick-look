@@ -408,6 +408,34 @@ final class CSVDocumentTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 2)
     }
 
+    // MARK: Review findings, round 5 (2026-12-07)
+
+    func testSearchWithOneHugeCharacterCanBeCancelled() throws {
+        // One grapheme of 60,000 combining accents: counting characters would check for
+        // cancellation far too rarely, so the check counts bytes compared.
+        let needle = String(repeating: "\u{301}", count: 60_000) + "\u{300}"
+        let doc = try document("h\nx" + String(repeating: "\u{301}", count: 150_000) + "\n")
+        var calls = 0
+        let started = Date()
+        let view = doc.makeView(filter: needle, sortColumn: nil, ascending: true, isCancelled: {
+            calls += 1
+            return calls > 3
+        })
+        XCTAssertNil(view)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+    }
+
+    func testSortedPageAfterAShrinkReportsIt() throws {
+        let source = CountingSource(Array("name,n\na,1\nb,2\nc,0\n".utf8))
+        let doc = try CSVDocument(source: source)
+        doc.buildIndex()
+        let view = try XCTUnwrap(doc.makeView(filter: "", sortColumn: 1, ascending: true))
+        XCTAssertFalse(doc.indexStatus.sourceChanged)
+        source.truncate(to: 15)
+        _ = doc.rows(in: view, 0..<3)
+        XCTAssertTrue(doc.indexStatus.sourceChanged)
+    }
+
     // MARK: Agreement with the original parser
 
     /// On LF-only input the new parser must agree with the original String-based one.

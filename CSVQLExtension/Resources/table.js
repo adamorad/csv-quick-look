@@ -72,11 +72,18 @@ function csvIndexProgress(status) {
   updateStatus();
 }
 
-// The file could not be read in full (it shrank): rows still missing will not arrive.
+// The file changed while it was open (it could not be read in full). Rows read from it
+// now may be missing or wrong, so the table is replaced by a notice to reopen it.
 function noteSourceChanged() {
   if (sourceChanged) return;
   sourceChanged = true;
-  renderKey = '';
+  document.getElementById('table-container').style.display = 'none';
+  document.getElementById('truncation-notice').style.display = 'none';
+  showEmptyMessage(false);
+  var el = document.createElement('div');
+  el.id = 'changed-message';
+  el.textContent = 'This file changed while it was open. Close and reopen the preview to see its current contents.';
+  document.body.appendChild(el);
   updateStatus();
 }
 
@@ -171,6 +178,7 @@ function scheduleRender() {
 }
 
 function render() {
+  if (sourceChanged) return;
   var container = document.getElementById('table-container');
   var n = rowCount();
   var fullHeight = n * ROW_H;
@@ -203,7 +211,7 @@ function render() {
     if (entry) {
       storePage(viewId, pg, entry.rows, entry.ids, entry.fetchedAt); // mark as recently used
       // A page fetched while the index was shorter may lack rows indexed since.
-      if (entry.rows.length < Math.min(pageSize, n - pg * pageSize) && !sourceChanged) {
+      if (entry.rows.length < Math.min(pageSize, n - pg * pageSize)) {
         missing = true;
         if (viewId === 0 && fileRows > entry.fetchedAt) requestPage(pg);
       }
@@ -224,11 +232,6 @@ function render() {
   var html = '';
   for (var i = start; i < end; i++) {
     var row = getRow(i);
-    if (!row && sourceChanged && cache.has(cacheKey(viewId, Math.floor(i / pageSize)))) {
-      // Its page arrived without it: the row is gone from the file.
-      html += '<tr class="unavailable"><td class="row-num-col"></td><td colspan="' + colCount + '">(no longer in the file)</td></tr>';
-      continue;
-    }
     if (!row) {
       html += '<tr class="loading"><td class="row-num-col"></td>';
       for (var c = 0; c < colCount; c++) html += '<td></td>';
@@ -309,7 +312,7 @@ function runQuery(label) {
     op: 'query', filter: filterText, sortColumn: sortColIndex, ascending: sortAsc
   }).then(function(reply) {
     if (seq !== querySeq || !reply || reply.cancelled) return;
-    if (reply.changed) sourceChanged = true;
+    if (reply.changed) { noteSourceChanged(); return; }
     queryBusy = '';
     viewId = reply.view;
     viewCount = reply.count || 0;
@@ -325,6 +328,10 @@ function runQuery(label) {
 // ─── Status bar ──────────────────────────────────────────────────
 function updateStatus() {
   var el = document.getElementById('status-text');
+  if (sourceChanged) {
+    el.textContent = 'File changed while open';
+    return;
+  }
   var parts = [];
   if (queryBusy) {
     parts.push(queryBusy);
@@ -334,8 +341,7 @@ function updateStatus() {
     var n = Math.min(fileRows, maxRows);
     parts.push(fmt(n) + (indexComplete ? '' : '+') + ' row' + (n !== 1 ? 's' : ''));
   }
-  if (sourceChanged) parts.push('file changed while reading; reopen to refresh');
-  else if (!indexComplete) parts.push('reading ' + Math.floor(indexFraction * 100) + '%');
+  if (!indexComplete) parts.push('reading ' + Math.floor(indexFraction * 100) + '%');
   parts.push(colCount + ' col' + (colCount !== 1 ? 's' : ''));
   el.textContent = parts.join(' · ');
 

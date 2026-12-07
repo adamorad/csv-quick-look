@@ -170,7 +170,9 @@ final class CSVDocument {
         var totalBytes: Int
         var isComplete: Bool
         /// Part of the file could not be read (e.g. it shrank since it was opened), while
-        /// indexing or reading rows. Rows shown may be missing or wrong.
+        /// indexing, reading rows or running a query. From then on, rows returned by this
+        /// document may be missing, cut short or wrong: callers should stop showing them and
+        /// open the file again (the Quick Look preview asks the user to reopen it).
         var sourceChanged: Bool = false
 
         var fraction: Double { totalBytes == 0 ? 1 : min(1, Double(bytesScanned) / Double(totalBytes)) }
@@ -540,8 +542,8 @@ struct CSVTextMatcher {
     // Reused scratch space for the match positions.
     private var ends: [Int] = []
     private var nextEnds: [Int] = []
-    /// Match attempts since cancellation was last checked.
-    private var attempts = 0
+    /// Bytes compared since cancellation was last checked.
+    private var work = 0
     /// A search stopped because `isCancelled` returned true; its result is meaningless.
     private(set) var wasCancelled = false
 
@@ -606,15 +608,13 @@ struct CSVTextMatcher {
         in haystack: UnsafeBufferPointer<UInt8>, _ spellings: [[[UInt8]]], _ first: [Bool], _ isCancelled: () -> Bool
     ) -> Bool {
         let n = haystack.count
-        // Checking costs little next to a match attempt, which can take up to
-        // (needle length × spellings) steps.
-        let checkEvery = max(1, 65_536 / max(1, spellings.count))
         var i = 0
         while i < n {
             if first[Int(haystack[i])] {
-                attempts += 1
-                if attempts >= checkEvery {
-                    attempts = 0
+                // Check about every million bytes compared: often enough to stop a slow
+                // search at once, rarely enough to cost nothing.
+                if work >= 1 << 20 {
+                    work = 0
                     if isCancelled() {
                         wasCancelled = true
                         return false
@@ -640,6 +640,7 @@ struct CSVTextMatcher {
                 for v in options where p + v.count <= n {
                     var k = 0
                     while k < v.count, haystack[p + k] == v[k] { k += 1 }
+                    work += k + 1
                     if k == v.count, !nextEnds.contains(p + v.count) { nextEnds.append(p + v.count) }
                 }
             }
