@@ -246,9 +246,10 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                 } else {
                     rows = row < maxRows ? document.rows(row..<(row + 1)) : []
                 }
-                let text = rows.first.flatMap { column >= 0 && column < $0.count ? $0[column] : nil }
+                var result: [String: Any] = ["view": viewID, "row": row, "column": column]
+                if let cells = rows.first, column >= 0, column < cells.count { result["text"] = cells[column] }
                 DispatchQueue.main.async { [weak self] in
-                    reply(["view": viewID, "row": row, "column": column, "text": text ?? NSNull()], nil)
+                    reply(result, nil)
                     self?.reportSourceChangeIfNeeded(document)
                 }
             }
