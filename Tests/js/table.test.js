@@ -23,6 +23,7 @@ function makePage(opts) {
   const queue = []; // undelivered replies
   const requests = [];
   const cellRequests = [];
+  const cssVars = {};
   let lastView = 0;
   const rowText = opts.rowText;
   const host = {
@@ -54,6 +55,7 @@ function makePage(opts) {
   const ctx = {
     console, Math, JSON, Number, String, Array, Set, Map, Object, setTimeout, clearTimeout,
     document: {
+      documentElement: { style: { setProperty(k, v) { cssVars[k] = v; } } },
       getElementById: id => (id === 'empty-message' || id === 'changed-message') ? (els[id] || null) : (els[id] || (els[id] = el(id))),
       createElement: () => el(''),
       body: { classList: { add() {}, remove() {} }, appendChild(c) { if (c.id) els[c.id] = c; } },
@@ -76,7 +78,7 @@ function makePage(opts) {
   });
   const container = els['table-container'];
   return {
-    ctx, requests, cellRequests,
+    ctx, requests, cellRequests, cssVars,
     // Delivers replies (all, or the first `n`) and lets the page react.
     // At most 2,000 replies per call, so that a page that keeps asking cannot hang the test.
     async deliver(n) {
@@ -207,6 +209,14 @@ const tests = {
     await new Promise(r => setImmediate(r));
     assert.strictEqual(p.cellRequests.length, 1);
     assert.strictEqual(cut.title, 'full text of 3:1');
+  },
+
+  // Hands-on test: row numbers of a large file were cut off ("163…").
+  async 'the row-number column fits the largest row number'() {
+    const small = makePage({ total: 900, pageSize: 50, pageBytes: 1e9, rowText: () => 'x' });
+    assert.strictEqual(small.cssVars['--rownum-width'], '48px');
+    const big = makePage({ total: 2_106_885, pageSize: 50, pageBytes: 1e9, rowText: () => 'x' });
+    assert.ok(parseInt(big.cssVars['--rownum-width'], 10) >= 7 * 7 + 20, big.cssVars['--rownum-width']);
   },
 
   async 'rows arrive in order with long rows cut into several replies'() {

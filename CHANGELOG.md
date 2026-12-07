@@ -20,6 +20,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A file that cannot be read in full while it is being opened (because it changed) is reported as changed, rather than shown with columns missing
 
 ### Fixed
+- Row numbers of files with more than 9,999 rows are no longer cut off: the row-number column widens to fit them
 - The preview page (`preview.html`, `table.js`, `style.css`) is now bundled in the extension: `project.yml` listed it under a `resources:` key that XcodeGen ignores, so the generated project built an extension without it and the preview stayed blank
 - The extension has the `com.apple.security.network.client` entitlement, without which WebKit's helper processes fail to start in the sandboxed extension and nothing is drawn
 - The extension also declares the content types macOS assigns to `.csv` and `.tsv` files (`public.comma-separated-values-text`, `public.tab-separated-values-text`); the identifiers it listed before do not resolve to declared types on current macOS

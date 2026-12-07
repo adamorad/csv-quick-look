@@ -235,9 +235,10 @@ html, body {
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   text-align: right;
-  min-width: 48px;
-  max-width: 48px;
-  width: 48px;
+  /* Wide enough for the largest row number; set by table.js as rows are counted. */
+  min-width: var(--rownum-width, 48px);
+  max-width: var(--rownum-width, 48px);
+  width: var(--rownum-width, 48px);
   cursor: default;
   padding-right: 10px;
   background: color-mix(in srgb, var(--bg-header) 60%, var(--bg) 40%) !important;
