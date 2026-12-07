@@ -21,6 +21,8 @@ class PreviewViewController: NSViewController, QLPreviewingController {
     private var pendingInitScript: String?
     private var pageLoaded = false
     private var latestStatus: CSVDocument.IndexStatus?
+    /// The page has been told that the file changed while open.
+    private var changeReported = false
     private var lastStatusPush = Date.distantPast
     private var views: [Int: CSVRowView] = [:]
     private var nextViewID = 1
@@ -77,6 +79,7 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                 guard let self, !indexCancellation.isCancelled else { handler(nil); return }
                 log.notice("first rows ready after \(self.elapsedMS(), privacy: .public) ms")
                 self.document = document
+                self.changeReported = false
                 self.maxRows = maxRows
                 self.views = [:]
                 self.latestStatus = status
@@ -137,6 +140,7 @@ class PreviewViewController: NSViewController, QLPreviewingController {
 
     private func indexDidProgress(_ status: CSVDocument.IndexStatus) {
         latestStatus = status
+        if let document { reportSourceChangeIfNeeded(document) }
         if status.isComplete {
             log.notice("index complete after \(self.elapsedMS(), privacy: .public) ms: \(status.rowCount, privacy: .public) rows")
         }
@@ -152,6 +156,16 @@ class PreviewViewController: NSViewController, QLPreviewingController {
             let json = String(data: data, encoding: .utf8)
         else { return }
         webView.evaluateJavaScript("csvIndexProgress(\(json));")
+    }
+
+    /// Tells the page, once, that the file changed while open, so it can stop showing rows.
+    /// Called after every read on the main queue, whatever became of the request (answered,
+    /// superseded or cancelled), so the signal cannot be lost with a discarded reply.
+    private func reportSourceChangeIfNeeded(_ document: CSVDocument) {
+        guard document === self.document, !changeReported, pageLoaded, document.indexStatus.sourceChanged else { return }
+        changeReported = true
+        log.notice("file changed while open")
+        webView.evaluateJavaScript("csvSourceChanged();")
     }
 
     private func elapsedMS() -> Int { Int(Date().timeIntervalSince(startTime) * 1000) }
@@ -178,7 +192,7 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                 return
             }
             let maxRows = self.maxRows
-            readQueue.async {
+            readQueue.async { [weak self] in
                 var result: [String: Any] = ["view": viewID, "start": start]
                 if let view {
                     let range = start..<min(start + count, view.count)
@@ -187,9 +201,10 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                 } else {
                     result["rows"] = document.rows(start..<min(start + count, maxRows))
                 }
-                // Only the flag: a full status here could be older than progress already sent.
-                if document.indexStatus.sourceChanged { result["changed"] = true }
-                DispatchQueue.main.async { reply(result, nil) }
+                DispatchQueue.main.async { [weak self] in
+                    reply(result, nil)
+                    self?.reportSourceChangeIfNeeded(document)
+                }
             }
 
         case "query":
@@ -204,6 +219,7 @@ class PreviewViewController: NSViewController, QLPreviewingController {
             if filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sortColumn == nil {
                 views = [:]
                 reply(["view": 0], nil)
+                reportSourceChangeIfNeeded(document)
                 return
             }
             let cancellation = CSVCancellation()
@@ -215,6 +231,7 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                     filter: filter, sortColumn: sortColumn, ascending: ascending, limit: maxRows,
                     isCancelled: { cancellation.isCancelled })
                 DispatchQueue.main.async {
+                    defer { self?.reportSourceChangeIfNeeded(document) }
                     guard let self, let view, !cancellation.isCancelled else {
                         reply(["cancelled": true], nil)
                         return
@@ -223,9 +240,7 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                     let id = self.nextViewID
                     self.nextViewID += 1
                     self.views = [id: view]
-                    var result: [String: Any] = ["view": id, "count": view.count]
-                    if document.indexStatus.sourceChanged { result["changed"] = true }
-                    reply(result, nil)
+                    reply(["view": id, "count": view.count], nil)
                 }
             }
 
@@ -249,6 +264,7 @@ extension PreviewViewController: WKNavigationDelegate {
             webView.evaluateJavaScript(script)
         }
         if let status = latestStatus { pushStatus(status) }
+        if let document { reportSourceChangeIfNeeded(document) }
     }
 }
 

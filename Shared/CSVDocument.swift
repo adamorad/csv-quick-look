@@ -36,6 +36,7 @@ final class CSVFileSource: CSVByteSource {
             var done = 0
             while done < wanted {
                 let got = pread(fd, buffer.baseAddress! + done, wanted - done, off_t(offset + done))
+                if got < 0, errno == EINTR { continue } // interrupted: try again
                 if got <= 0 { break } // error or file shrank: return what we have
                 done += got
             }
@@ -118,10 +119,12 @@ final class CSVDocument {
         maxCellLength: Int = 2_000, checkpointStride: Int = 32, indexChunkSize: Int = 4 << 20
     ) throws {
         var source = source
+        var openedShort = false
         var bom = source.read(offset: 0, count: 4).withUnsafeBufferPointer { CSVFormatDetector.byteOrderMark(of: $0) }
         if bom == .utf16LE || bom == .utf16BE {
             // Slow path: UTF-16 cannot be scanned bytewise, so convert the whole file once.
             let raw = Data(source.read(offset: 0, count: source.size))
+            openedShort = raw.count < source.size // the file shrank while being opened
             guard let text = String(data: raw, encoding: bom == .utf16LE ? .utf16LittleEndian : .utf16BigEndian) else {
                 throw CSVDocumentError.unsupportedEncoding
             }
@@ -152,6 +155,7 @@ final class CSVDocument {
         } else {
             headers = []
         }
+        sourceChanged = openedShort
     }
 
     /// Opens a file; a `.tsv` or `.tab` file prefers tab when the delimiter is detected.
@@ -611,16 +615,8 @@ struct CSVTextMatcher {
         var i = 0
         while i < n {
             if first[Int(haystack[i])] {
-                // Check about every million bytes compared: often enough to stop a slow
-                // search at once, rarely enough to cost nothing.
-                if work >= 1 << 20 {
-                    work = 0
-                    if isCancelled() {
-                        wasCancelled = true
-                        return false
-                    }
-                }
-                if match(haystack, at: i, spellings) { return true }
+                if match(haystack, at: i, spellings, isCancelled) { return true }
+                if wasCancelled { return false }
             }
             i += 1
         }
@@ -630,11 +626,22 @@ struct CSVTextMatcher {
     /// Follows every spelling of each needle character in turn, keeping the set of
     /// positions where a partial match can continue. Uses no recursion, so long needles
     /// cannot exhaust the stack.
-    private mutating func match(_ haystack: UnsafeBufferPointer<UInt8>, at start: Int, _ spellings: [[[UInt8]]]) -> Bool {
+    private mutating func match(
+        _ haystack: UnsafeBufferPointer<UInt8>, at start: Int, _ spellings: [[[UInt8]]], _ isCancelled: () -> Bool
+    ) -> Bool {
         let n = haystack.count
         ends.removeAll(keepingCapacity: true)
         ends.append(start)
         for options in spellings {
+            // Check about every million bytes compared: often enough to stop a slow search
+            // at once, even within one long attempt, and rarely enough to cost nothing.
+            if work >= 1 << 20 {
+                work = 0
+                if isCancelled() {
+                    wasCancelled = true
+                    return false
+                }
+            }
             nextEnds.removeAll(keepingCapacity: true)
             for p in ends {
                 for v in options where p + v.count <= n {

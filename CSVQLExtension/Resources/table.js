@@ -64,6 +64,11 @@ function initTable(cfg) {
   updateStatus();
 }
 
+// Called by Swift, once, when it finds that the file changed while open.
+function csvSourceChanged() {
+  noteSourceChanged();
+}
+
 function csvIndexProgress(status) {
   var before = rowCount();
   var wasComplete = indexComplete;
@@ -79,6 +84,10 @@ function noteSourceChanged() {
   sourceChanged = true;
   document.getElementById('table-container').style.display = 'none';
   document.getElementById('truncation-notice').style.display = 'none';
+  var search = document.getElementById('search-input');
+  search.disabled = true;
+  clearTimeout(searchTimer);
+  queryBusy = '';
   showEmptyMessage(false);
   var el = document.createElement('div');
   el.id = 'changed-message';
@@ -129,7 +138,6 @@ function requestPage(page) {
   }).then(function(reply) {
     inFlight.delete(key);
     if (!reply || reply.stale) return;
-    if (reply.changed) noteSourceChanged();
     storePage(reply.view, page, reply.rows, reply.ids || null, knownRows);
     if (reply.view === viewId) render();
   }, function() {
@@ -305,6 +313,7 @@ function setFilter(query) {
 }
 
 function runQuery(label) {
+  if (sourceChanged) return;
   var seq = ++querySeq;
   queryBusy = label;
   updateStatus();
@@ -312,7 +321,6 @@ function runQuery(label) {
     op: 'query', filter: filterText, sortColumn: sortColIndex, ascending: sortAsc
   }).then(function(reply) {
     if (seq !== querySeq || !reply || reply.cancelled) return;
-    if (reply.changed) { noteSourceChanged(); return; }
     queryBusy = '';
     viewId = reply.view;
     viewCount = reply.count || 0;

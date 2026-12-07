@@ -11,7 +11,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Very long cells are shortened in the table; hover a cell to see up to 2,000 characters
 - The delimiter is detected from how consistently each candidate splits the first rows into the same number of fields, rather than from how often it occurs, so a TSV whose cells contain many commas is no longer shown as one column; `.tsv` and `.tab` files prefer tab when candidates are equally consistent
 - The filter is case-insensitive and matches text as it is shown: escaped quotes (`""`) count as one quote, and a cell is searched in the encoding it is displayed in
-- If the file changes while its preview is open, the preview says so and asks to reopen it, instead of showing rows that may no longer be in the file
+- If the file shrinks or is rewritten shorter while its preview is open, the preview notices when a read comes up short, says so and asks to reopen it, instead of showing rows that may no longer be in the file. Content appended to the file after it was opened appears only after reopening
 
 ### Fixed
 - The preview page (`preview.html`, `table.js`, `style.css`) is now bundled in the extension: `project.yml` listed it under a `resources:` key that XcodeGen ignores, so the generated project built an extension without it and the preview stayed blank

@@ -436,6 +436,16 @@ final class CSVDocumentTests: XCTestCase {
         XCTAssertTrue(doc.indexStatus.sourceChanged)
     }
 
+    // MARK: Review findings, round 6 (2026-12-07)
+
+    func testUTF16FileThatShrinksWhileOpeningIsReported() throws {
+        let text = "name\nalpha\nbeta\n"
+        let source = CountingSource([0xFF, 0xFE] + Array(text.data(using: .utf16LittleEndian)!))
+        source.truncate(to: 18, afterReads: 1) // after the byte-order mark is read
+        let doc = try CSVDocument(source: source)
+        XCTAssertTrue(doc.indexStatus.sourceChanged)
+    }
+
     // MARK: Agreement with the original parser
 
     /// On LF-only input the new parser must agree with the original String-based one.
