@@ -73,7 +73,7 @@ class PreviewViewController: NSViewController, QLPreviewingController {
             document.indexNextChunk()
             let firstPage = document.pageRows(0..<min(Self.pageSize, maxRows))
             // Long rows make smaller pages, so that each page stays about the same size.
-            let pageSize = firstPage.cut ? max(1, firstPage.rows.count) : Self.pageSize
+            let pageSize = Self.rowsPerPage(firstPage)
             let status = document.indexStatus
 
             DispatchQueue.main.async {
@@ -135,6 +135,14 @@ class PreviewViewController: NSViewController, QLPreviewingController {
             let json = String(data: data, encoding: .utf8)
         else { return nil }
         return "initTable(\(json));"
+    }
+
+    /// Rows per page so that a page holds about `CSVDocument.maxPageBytes` of text, judged
+    /// from the first page (which may hold only a few rows if they are long).
+    private static func rowsPerPage(_ firstPage: (rows: [[String]], cut: Bool)) -> Int {
+        let bytes = firstPage.rows.reduce(0) { $0 + $1.reduce(0) { $0 + $1.utf8.count + 1 } }
+        guard bytes > 0 else { return pageSize }
+        return min(pageSize, max(1, firstPage.rows.count * CSVDocument.maxPageBytes / bytes))
     }
 
     private static func statusObject(_ status: CSVDocument.IndexStatus) -> [String: Any] {
