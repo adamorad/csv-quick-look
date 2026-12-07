@@ -57,7 +57,8 @@ function initTable(cfg) {
   var searchInput = document.getElementById('search-input');
   searchInput.addEventListener('input', onSearchInput);
   searchInput.addEventListener('keydown', function(e) {
-    if (e.key === 'Escape') { searchInput.value = ''; setFilter(''); }
+    // Cancel a pending debounced search too, or it would bring the cleared text back.
+    if (e.key === 'Escape') { clearTimeout(searchTimer); searchInput.value = ''; setFilter(''); }
   });
 
   render();
