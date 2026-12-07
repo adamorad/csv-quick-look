@@ -248,21 +248,26 @@ enum CSVTextDecoder {
     /// The first `maxBytes` bytes of `bytes`, shortened so that a UTF-8 character is not cut.
     static func prefix(_ bytes: UnsafeBufferPointer<UInt8>, maxBytes: Int) -> UnsafeBufferPointer<UInt8> {
         guard bytes.count > maxBytes else { return bytes }
-        return withoutPartialCharacter(UnsafeBufferPointer(rebasing: bytes[0..<maxBytes]))
+        return UnsafeBufferPointer(rebasing: bytes[0..<cutPoint(bytes, at: maxBytes)])
     }
 
-    /// `bytes` without a UTF-8 character that is cut off at its end.
-    static func withoutPartialCharacter(_ bytes: UnsafeBufferPointer<UInt8>) -> UnsafeBufferPointer<UInt8> {
-        let n = bytes.count
-        // Back up over continuation bytes to the start of the last character, and drop it
-        // if it does not fit completely.
+    /// Where to cut `bytes` at or before `end` without splitting a UTF-8 character.
+    ///
+    /// The bytes after `end` decide: the last character is only moved out if they continue
+    /// it as UTF-8. A byte such as Windows-1252 "é" (E9) followed by ASCII is kept.
+    static func cutPoint(_ bytes: UnsafeBufferPointer<UInt8>, at end: Int) -> Int {
+        guard end > 0, end < bytes.count else { return min(max(end, 0), bytes.count) }
         var back = 0
-        while back < 3, n - back - 1 >= 0, bytes[n - back - 1] & 0xC0 == 0x80 { back += 1 }
-        let lead = n - back - 1
-        guard lead >= 0 else { return bytes }
+        while back < 3, end - back - 1 >= 0, bytes[end - back - 1] & 0xC0 == 0x80 { back += 1 }
+        let lead = end - back - 1
+        guard lead >= 0 else { return end }
         let b = bytes[lead]
-        let length = b < 0x80 ? 1 : (b >= 0xF0 ? 4 : (b >= 0xE0 ? 3 : (b >= 0xC0 ? 2 : 1)))
-        return length > back + 1 ? UnsafeBufferPointer(rebasing: bytes[0..<lead]) : bytes
+        let length = b >= 0xF0 ? 4 : (b >= 0xE0 ? 3 : (b >= 0xC0 ? 2 : 1))
+        guard length > back + 1 else { return end }
+        // The character would need `missing` more bytes; are they there and continuation bytes?
+        let missing = length - back - 1
+        let continues = (end..<min(bytes.count, end + missing)).allSatisfy { bytes[$0] & 0xC0 == 0x80 }
+        return continues ? lead : end
     }
 }
 
@@ -271,20 +276,24 @@ enum CSVFormatDetector {
 
     /// Picks the candidate that splits the sample's rows most consistently.
     ///
-    /// For each candidate the sample is split into rows and fields with the normal quoting
-    /// rules. A candidate scores one point for every row with as many fields as the first
-    /// row, provided the first row has at least two. The highest score wins; ties go to
-    /// `preferred` (e.g. tab for a `.tsv` file), then to the candidate giving more fields,
-    /// then to the earlier candidate. A sample that no candidate splits gives `preferred`,
-    /// or a comma.
+    /// For each candidate (and `preferred`, if it is not one of them) the sample is split
+    /// into rows and fields with the normal quoting rules. A candidate scores one point for
+    /// every row with as many fields as the first row, provided the first row has at least
+    /// two. The highest score wins. Ties go, in order, to `preferred` (e.g. tab for a `.tsv`
+    /// file), to the candidate with fewer misplaced quotes (a `"` inside an unquoted field,
+    /// or text after a closing quote: signs that the field was split in the wrong place), to
+    /// the candidate giving more fields, and to the earlier candidate. A sample that no
+    /// candidate splits gives `preferred`, or a comma.
     /// - Parameter isWholeFile: the sample ends where the file ends, so its last row is complete.
     static func detectDelimiter(
         in sample: UnsafeBufferPointer<UInt8>, isWholeFile: Bool = false, preferred: UInt8? = nil,
         maxRows: Int = 100
     ) -> UInt8 {
-        // Ranked by score, then by being preferred, then by field count.
-        var best: (score: Int, preferred: Bool, fields: Int, delimiter: UInt8)?
-        for candidate in delimiterCandidates {
+        var candidates = delimiterCandidates
+        if let p = preferred, !candidates.contains(p) { candidates.append(p) }
+        // Larger is better, compared in order.
+        var best: (rank: [Int], delimiter: UInt8)?
+        for candidate in candidates {
             var rows: [Range<Int>] = []
             var scanner = CSVRowBoundaryScanner(delimiter: candidate, startOffset: 0)
             let stopped = !scanner.feed(sample, base: 0) { rows.append($0); return rows.count < maxRows }
@@ -292,9 +301,10 @@ enum CSVFormatDetector {
             if !stopped, isWholeFile || rows.isEmpty { scanner.finish(at: sample.count) { rows.append($0); return true } }
             var expected = 0
             var score = 0
+            var misplacedQuotes = 0
             for (i, r) in rows.enumerated() {
-                var fields = 0
-                CSVRowParser.parseRow(UnsafeBufferPointer(rebasing: sample[r]), delimiter: candidate) { _ in fields += 1 }
+                let row = UnsafeBufferPointer(rebasing: sample[r])
+                let fields = fieldCount(row, delimiter: candidate, misplacedQuotes: &misplacedQuotes)
                 if i == 0 {
                     guard fields >= 2 else { break }
                     expected = fields
@@ -302,14 +312,41 @@ enum CSVFormatDetector {
                 if fields == expected { score += 1 }
             }
             guard score > 0 else { continue }
-            let entry = (score, candidate == preferred, expected, candidate)
-            if let b = best {
-                if (entry.0, entry.1 ? 1 : 0, entry.2) > (b.score, b.preferred ? 1 : 0, b.fields) { best = entry }
-            } else {
-                best = entry
-            }
+            let rank = [score, candidate == preferred ? 1 : 0, -misplacedQuotes, expected]
+            if best.map({ $0.rank.lexicographicallyPrecedes(rank) }) ?? true { best = (rank, candidate) }
         }
         return best?.delimiter ?? preferred ?? delimiterCandidates[0]
+    }
+
+    /// Counts the fields of one row as `CSVRowParser` splits it, adding to `misplacedQuotes`
+    /// each quote inside an unquoted field and each closing quote followed by other text.
+    static func fieldCount(_ row: UnsafeBufferPointer<UInt8>, delimiter: UInt8, misplacedQuotes: inout Int) -> Int {
+        let n = row.count
+        var i = 0
+        var fields = 0
+        while true {
+            fields += 1
+            if i < n, row[i] == CSVByte.quote {
+                i += 1
+                while i < n {
+                    if row[i] == CSVByte.quote {
+                        if i + 1 < n, row[i + 1] == CSVByte.quote { i += 2; continue }
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+                if i < n, row[i] != delimiter, row[i] != CSVByte.lf, row[i] != CSVByte.cr { misplacedQuotes += 1 }
+                while i < n, row[i] != delimiter, row[i] != CSVByte.lf, row[i] != CSVByte.cr { i += 1 }
+            } else {
+                while i < n, row[i] != delimiter, row[i] != CSVByte.lf, row[i] != CSVByte.cr {
+                    if row[i] == CSVByte.quote { misplacedQuotes += 1 }
+                    i += 1
+                }
+            }
+            if i >= n || row[i] != delimiter { return fields }
+            i += 1
+        }
     }
 
     enum ByteOrderMark: Equatable {

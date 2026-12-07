@@ -114,6 +114,7 @@ function requestPage(page) {
   }).then(function(reply) {
     inFlight.delete(key);
     if (!reply || reply.stale) return;
+    if (reply.status) { applyStatus(reply.status); updateStatus(); } // e.g. the file shrank
     storePage(reply.view, page, reply.rows, reply.ids || null, knownRows);
     if (reply.view === viewId) render();
   }, function() {

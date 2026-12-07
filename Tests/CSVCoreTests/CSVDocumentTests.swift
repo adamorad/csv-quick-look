@@ -256,7 +256,7 @@ final class CSVDocumentTests: XCTestCase {
         source.largestRead = 0
         XCTAssertEqual(doc.rows(0..<2), [["xxxxxxxxxx…", "…"], ["short", "row"]])
         XCTAssertEqual(doc.rows(in: view, 0..<1), [["xxxxxxxxxx…", "…"]])
-        XCTAssertLessThanOrEqual(source.largestRead, CSVDocument.maxDisplayRowBytes + 2) // +2: is only the line break beyond?
+        XCTAssertLessThanOrEqual(source.largestRead, CSVDocument.maxDisplayRowBytes + 3) // +3: lookahead past the cut
         // A long cell cut between the bytes of a character keeps valid text.
         let emoji = try document("a\na" + String(repeating: "😀", count: 10) + "\n", maxCell: 3)
         XCTAssertEqual(allRows(emoji), [["a😀😀…"]])
@@ -320,6 +320,39 @@ final class CSVDocumentTests: XCTestCase {
         let doc = try document(bytes)
         XCTAssertEqual(doc.makeView(filter: "€", sortColumn: nil, ascending: true)?.rowIDs, [])
         XCTAssertEqual(doc.makeView(filter: "É", sortColumn: nil, ascending: true)?.rowIDs, [1])
+    }
+
+    // MARK: Review findings, round 3 (2026-12-07)
+
+    func testDelimiterTiesPreferWellPlacedQuotes() throws {
+        let doc = try document("first;middle;last,\"notes\"\nDoe;J;Jane,\"x,y\"\n")
+        XCTAssertEqual(doc.delimiter, 0x2C)
+        XCTAssertEqual(allRows(doc), [["Doe;J;Jane", "x,y"]])
+    }
+
+    func testCustomPreferredDelimiterIsConsidered() throws {
+        let doc = try CSVDocument(source: CSVMemorySource(Array("a:b,c\nx:y\nu:v\n".utf8)), preferredDelimiter: 0x3A)
+        XCTAssertEqual(doc.delimiter, 0x3A)
+    }
+
+    func testRowCutKeepsWindows1252AndRespectsOpenQuotes() throws {
+        let cap = CSVDocument.maxDisplayRowBytes
+        // E9 followed by ASCII is Windows-1252 "é", not the start of a UTF-8 character.
+        let cp1252: [UInt8] = Array("a,b,c\n".utf8) + Array(repeating: 0x78, count: cap - 2) + [0x2C, 0xE9]
+            + Array("X,tail\n".utf8)
+        XCTAssertEqual(try document(cp1252, maxCell: 10).rows(0..<1), [["xxxxxxxxxx…", "é…", "…"]])
+        // The "\n" beyond the cap is inside an unterminated quote, not a line break.
+        let open = try document("a,b,c\n" + String(repeating: "x", count: cap - 3) + ",\"v\n", maxCell: 10)
+        XCTAssertEqual(open.rows(0..<1), [["xxxxxxxxxx…", "v…", "…"]])
+    }
+
+    func testPagingAfterTheFileShrankReportsIt() throws {
+        let source = CountingSource(Array("a,b\nx,2\nx,4\n".utf8))
+        let doc = try CSVDocument(source: source)
+        doc.buildIndex()
+        source.truncate(to: 10)
+        XCTAssertEqual(doc.rows(0..<2), [["x", "2"]])
+        XCTAssertTrue(doc.indexStatus.sourceChanged)
     }
 
     // MARK: Agreement with the original parser

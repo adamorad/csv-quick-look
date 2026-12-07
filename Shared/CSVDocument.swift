@@ -169,8 +169,8 @@ final class CSVDocument {
         var bytesScanned: Int
         var totalBytes: Int
         var isComplete: Bool
-        /// The file could not be read to its end (e.g. it shrank while being indexed).
-        /// Indexing has stopped; the rows found so far may be wrong.
+        /// Part of the file could not be read (e.g. it shrank since it was opened), while
+        /// indexing or reading rows. Rows shown may be missing or wrong.
         var sourceChanged: Bool = false
 
         var fraction: Double { totalBytes == 0 ? 1 : min(1, Double(bytesScanned) / Double(totalBytes)) }
@@ -249,7 +249,8 @@ final class CSVDocument {
 
         let ranges = Self.rowRanges(
             in: source, delimiter: delimiter, from: start,
-            skip: firstFileRow - checkpointIndex * checkpointStride, count: hi - lo)
+            skip: firstFileRow - checkpointIndex * checkpointStride, count: hi - lo,
+            onShortRead: { noteSourceChanged() })
         guard let first = ranges.first, let last = ranges.last else { return [] }
         let spanLength = last.upperBound - first.lowerBound
         guard spanLength <= Self.maxDisplayRowBytes else {
@@ -257,6 +258,7 @@ final class CSVDocument {
             return ranges.map { displayRow(at: $0) }
         }
         let span = source.read(offset: first.lowerBound, count: spanLength)
+        if span.count < spanLength { noteSourceChanged() }
         return span.withUnsafeBufferPointer { buffer in
             ranges.map { r in
                 let lo = r.lowerBound - first.lowerBound
@@ -275,15 +277,39 @@ final class CSVDocument {
 
     private func displayRow(at range: Range<Int>) -> [String] {
         let cap = Self.maxDisplayRowBytes
-        // Two extra bytes show whether only the line break lies beyond the cap.
-        let bytes = source.read(offset: range.lowerBound, count: min(range.count, cap + 2))
+        // Three extra bytes show whether only the line break lies beyond the cap, and
+        // whether a character at the cap continues past it.
+        let wanted = min(range.count, cap + 3)
+        let bytes = source.read(offset: range.lowerBound, count: wanted)
+        if bytes.count < wanted { noteSourceChanged() }
         return bytes.withUnsafeBufferPointer { buffer in
-            let onlyLineBreakBeyond = bytes.count == range.count
-                && buffer.dropFirst(min(cap, buffer.count)).allSatisfy { $0 == CSVByte.cr || $0 == CSVByte.lf }
-            guard buffer.count > cap, !onlyLineBreakBeyond else { return displayRow(buffer, cut: false) }
-            let head = CSVTextDecoder.withoutPartialCharacter(UnsafeBufferPointer(rebasing: buffer[0..<cap]))
-            return displayRow(head, cut: true)
+            if buffer.count == range.count {
+                // The whole row was read. It counts as complete if it fits, or if only its
+                // line break lies beyond the cap (a real one, not inside an open quote).
+                let onlyLineBreakBeyond = buffer.dropFirst(min(cap, buffer.count))
+                    .allSatisfy { $0 == CSVByte.cr || $0 == CSVByte.lf }
+                if buffer.count <= cap || (onlyLineBreakBeyond && endsWithRowTerminator(buffer)) {
+                    return displayRow(buffer, cut: false)
+                }
+            }
+            let end = CSVTextDecoder.cutPoint(buffer, at: min(cap, buffer.count))
+            return displayRow(UnsafeBufferPointer(rebasing: buffer[0..<end]), cut: true)
         }
+    }
+
+    /// Whether a complete row ends with a line break outside quotes (rather than at the end
+    /// of the file inside an unterminated quoted field).
+    private func endsWithRowTerminator(_ row: UnsafeBufferPointer<UInt8>) -> Bool {
+        var scanner = CSVRowBoundaryScanner(delimiter: delimiter, startOffset: 0)
+        var end = -1
+        scanner.feed(row, base: 0) { end = $0.upperBound; return false }
+        return end == row.count
+    }
+
+    private func noteSourceChanged() {
+        lock.lock()
+        sourceChanged = true
+        lock.unlock()
     }
 
     /// - Parameter cut: `bytes` is only the start of the row; its last field is marked as
@@ -322,9 +348,10 @@ final class CSVDocument {
 
     /// Scans from `offset` (which must be a row start), skips `skip` rows and returns the
     /// byte ranges of the next `count` rows (fewer at the end of the file).
+    /// `onShortRead` is called if the source returns less than it should (the file shrank).
     static func rowRanges(
         in source: CSVByteSource, delimiter: UInt8, from offset: Int, skip: Int, count: Int,
-        chunkSize: Int = 256 << 10
+        chunkSize: Int = 256 << 10, onShortRead: () -> Void = {}
     ) -> [Range<Int>] {
         var scanner = CSVRowBoundaryScanner(delimiter: delimiter, startOffset: offset)
         var ranges: [Range<Int>] = []
@@ -349,7 +376,11 @@ final class CSVDocument {
             if chunk.count < chunkSize {
                 // At the real end of the file the last row counts even without a line
                 // break; after a short read (the file shrank) it may be incomplete.
-                if chunk.count == expected { scanner.finish(at: position, onRow: onRow) }
+                if chunk.count == expected {
+                    scanner.finish(at: position, onRow: onRow)
+                } else {
+                    onShortRead()
+                }
                 return ranges
             }
         }

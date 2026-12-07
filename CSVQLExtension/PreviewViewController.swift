@@ -187,6 +187,8 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                 } else {
                     result["rows"] = document.rows(start..<min(start + count, maxRows))
                 }
+                let status = document.indexStatus
+                if status.sourceChanged { result["status"] = Self.statusObject(status) }
                 DispatchQueue.main.async { reply(result, nil) }
             }
 
