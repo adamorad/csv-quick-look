@@ -117,6 +117,7 @@ class PreviewViewController: NSViewController, QLPreviewingController {
         let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let config: [String: Any] = [
             "headers": document.headers,
+            "totalColumns": document.totalColumnCount,
             "rows": firstRows,
             "status": Self.statusObject(status),
             "isDark": isDark,

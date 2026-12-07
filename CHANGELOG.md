@@ -13,6 +13,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The filter is case-insensitive and matches text as it is shown: escaped quotes (`""`) count as one quote, and a cell is searched in the encoding it is displayed in
 - If the file shrinks or is rewritten shorter while its preview is open, the preview notices when a read comes up short, says so and asks to reopen it, instead of showing rows that may no longer be in the file. Content appended to the file after it was opened appears only after reopening
 - UTF-16 files are converted a piece at a time, using about half the memory they did before; UTF-16 files larger than 256 MB are not previewed, since they have to be converted whole before any rows can be shown
+- Only the first 1,000 columns of a very wide file are shown, filtered and sorted, and the preview says how many columns the file has; each page of rows stays small however wide the header is
 
 ### Fixed
 - The preview page (`preview.html`, `table.js`, `style.css`) is now bundled in the extension: `project.yml` listed it under a `resources:` key that XcodeGen ignores, so the generated project built an extension without it and the preview stayed blank

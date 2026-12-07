@@ -13,6 +13,7 @@ var CACHE_PAGES = 40;
 var MAX_TEXT = 300;          // characters drawn per cell; the tooltip shows the rest
 
 var colCount = 0;
+var totalCols = 0; // columns in the file; only the first colCount are shown
 var pageSize = 200;
 var maxRows = 100000;
 var fileRows = 0;            // data rows indexed so far (all of them once complete)
@@ -42,6 +43,7 @@ function initTable(cfg) {
   document.getElementById('file-name').textContent = cfg.fileName;
 
   colCount = cfg.headers.length;
+  totalCols = Math.max(colCount, cfg.totalColumns || 0);
   pageSize = cfg.pageSize;
   maxRows = cfg.maxRows;
   applyStatus(cfg.status);
@@ -351,12 +353,15 @@ function updateStatus() {
     parts.push(fmt(n) + (indexComplete ? '' : '+') + ' row' + (n !== 1 ? 's' : ''));
   }
   if (!indexComplete) parts.push('reading ' + Math.floor(indexFraction * 100) + '%');
-  parts.push(colCount + ' col' + (colCount !== 1 ? 's' : ''));
+  parts.push((totalCols > colCount ? fmt(colCount) + ' of ' : '') + fmt(totalCols) + ' col' + (totalCols !== 1 ? 's' : ''));
   el.textContent = parts.join(' · ');
 
   var notice = document.getElementById('truncation-notice');
-  if (fileRows > maxRows) {
-    notice.textContent = 'Showing first ' + fmt(maxRows) + ' of ' + fmt(fileRows) + (indexComplete ? '' : '+') + ' rows';
+  var cut = [];
+  if (fileRows > maxRows) cut.push(fmt(maxRows) + ' of ' + fmt(fileRows) + (indexComplete ? '' : '+') + ' rows');
+  if (totalCols > colCount) cut.push(fmt(colCount) + ' of ' + fmt(totalCols) + ' columns');
+  if (cut.length) {
+    notice.textContent = 'Showing first ' + cut.join(' and ');
     notice.style.display = 'block';
   } else {
     notice.style.display = 'none';

@@ -87,7 +87,10 @@ enum CSVDocumentError: LocalizedError {
 /// Thread safety: all methods may be called from any thread. Indexing calls are
 /// serialized; reads and queries run concurrently with them.
 final class CSVDocument {
+    /// Column names, at most `maxColumns` of them.
     let headers: [String]
+    /// Columns in the header row, including those beyond `maxColumns` that are not shown.
+    let totalColumnCount: Int
     let delimiter: UInt8
     let byteOrderMark: CSVFormatDetector.ByteOrderMark
     /// Cells longer than this many characters are cut off in `rows(_:)` and `rows(in:)`.
@@ -97,6 +100,10 @@ final class CSVDocument {
 
     /// At most this many bytes of a row are read to display it; longer rows are cut.
     static let maxDisplayRowBytes = 1 << 20
+
+    /// At most this many columns are shown, so that a page of rows stays small however
+    /// wide the header is (short rows are padded to the column count).
+    static let maxColumns = 1_000
 
     /// Bytes read at a time while converting a UTF-16 file, between cancellation checks.
     static let openChunkSize = 4 << 20
@@ -217,10 +224,15 @@ final class CSVDocument {
         if let headerRange = headerRanges.first {
             // Read the whole header so that every column is counted, however long; only a
             // bounded part of each name is decoded.
+            if isCancelled() { throw CSVDocumentError.cancelled }
             let bytes = source.read(offset: headerRange.lowerBound, count: headerRange.count)
-            headers = bytes.withUnsafeBufferPointer { Self.fields(of: $0, delimiter: delim, maxLength: maxCellLength) }
+            (headers, totalColumnCount) = bytes.withUnsafeBufferPointer {
+                Self.fields(of: $0, delimiter: delim, maxLength: maxCellLength, maxFields: Self.maxColumns)
+            }
+            if isCancelled() { throw CSVDocumentError.cancelled }
         } else {
             headers = []
+            totalColumnCount = 0
         }
         sourceChanged = openedShort
     }
@@ -396,9 +408,10 @@ final class CSVDocument {
     /// - Parameter cut: `bytes` is only the start of the row; its last field is marked as
     ///   cut and the fields after it are shown as "…".
     private func displayRow(_ bytes: UnsafeBufferPointer<UInt8>, cut: Bool) -> [String] {
-        var row = Self.fields(of: bytes, delimiter: delimiter, maxLength: maxCellLength)
-        if cut, let last = row.last, !last.hasSuffix("…") { row[row.count - 1] = last + "…" }
         let n = columnCount
+        var (row, total) = Self.fields(of: bytes, delimiter: delimiter, maxLength: maxCellLength, maxFields: n)
+        // Mark the cut unless it lies in a column that is not shown.
+        if cut, total <= n, let last = row.last, !last.hasSuffix("…") { row[row.count - 1] = last + "…" }
         if row.count < n {
             row.append(contentsOf: repeatElement(cut ? "…" : "", count: n - row.count))
         } else if row.count > n {
@@ -408,11 +421,20 @@ final class CSVDocument {
     }
 
     static func fields(of bytes: UnsafeBufferPointer<UInt8>, delimiter: UInt8, maxLength: Int) -> [String] {
+        fields(of: bytes, delimiter: delimiter, maxLength: maxLength, maxFields: .max).fields
+    }
+
+    /// The first `maxFields` fields as text, and how many fields the row has.
+    static func fields(
+        of bytes: UnsafeBufferPointer<UInt8>, delimiter: UInt8, maxLength: Int, maxFields: Int
+    ) -> (fields: [String], total: Int) {
         var out: [String] = []
+        var total = 0
         CSVRowParser.parseRow(bytes, delimiter: delimiter) { field in
-            out.append(displayText(field, maxLength: maxLength))
+            if total < maxFields { out.append(displayText(field, maxLength: maxLength)) }
+            total += 1
         }
-        return out
+        return (out, total)
     }
 
     /// The field as text, cut to `maxLength` characters plus "…". Only a bounded prefix of a
@@ -492,7 +514,8 @@ final class CSVDocument {
         var ids: [Int32] = []
         var ranges: [Range<Int>] = []
         var keys: [CSVSortKey] = []
-        let sortCol = sortColumn.flatMap { $0 >= 0 && $0 < columnCount ? $0 : nil }
+        let shown = columnCount
+        let sortCol = sortColumn.flatMap { $0 >= 0 && $0 < shown ? $0 : nil }
         let delim = delimiter
         var cancelled = false
         var matcher = CSVTextMatcher(needle)
@@ -511,13 +534,17 @@ final class CSVDocument {
             if matcher != nil {
                 // Cheap check on the raw row first, then per field so that a match
                 // spanning a delimiter or a quote does not count.
+                // Only shown columns are searched.
                 let rowMayMatch = matcher!.mayMatchRow(bytes, isCancelled: isCancelled)
                 var matched = false
                 if rowMayMatch {
+                    var index = 0
                     CSVRowParser.parseRow(bytes, delimiter: delim) { field in
-                        if !matched, !matcher!.wasCancelled, matcher!.matchesField(field, isCancelled: isCancelled) {
+                        if !matched, index < shown, !matcher!.wasCancelled,
+                            matcher!.matchesField(field, isCancelled: isCancelled) {
                             matched = true
                         }
+                        index += 1
                     }
                 }
                 if matcher!.wasCancelled {

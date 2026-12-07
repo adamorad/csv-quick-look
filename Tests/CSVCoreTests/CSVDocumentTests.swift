@@ -492,6 +492,45 @@ final class CSVDocumentTests: XCTestCase {
         XCTAssertEqual(doc.rows(1..<2), [["z", "2"]])
     }
 
+    // MARK: Das Commander review, round 4 (2026-12-07)
+
+    func testWideHeaderShowsBoundedColumns() throws {
+        let wide = 25_000
+        let header = (0..<wide).map { "c\($0)" }.joined(separator: ",")
+        let hidden = String(repeating: ",", count: CSVDocument.maxColumns + 5) + "needle"
+        let csv = header + "\n" + String(repeating: "x\n", count: 300) + hidden + "\n"
+        let doc = try CSVDocument(source: CSVMemorySource(Array(csv.utf8)), delimiter: 0x2C)
+        doc.buildIndex()
+        XCTAssertEqual(doc.totalColumnCount, wide)
+        XCTAssertEqual(doc.columnCount, CSVDocument.maxColumns)
+        XCTAssertEqual(doc.headers.last, "c\(CSVDocument.maxColumns - 1)")
+        let page = doc.rows(0..<200)
+        XCTAssertEqual(page.count, 200)
+        XCTAssertEqual(page.map(\.count).reduce(0, +), 200 * CSVDocument.maxColumns)
+        // Only shown columns are filtered and sorted.
+        XCTAssertEqual(doc.makeView(filter: "needle", sortColumn: nil, ascending: true)?.count, 0)
+        XCTAssertEqual(doc.makeView(filter: "x", sortColumn: CSVDocument.maxColumns + 5, ascending: false)?.rowIDs,
+                       Array(0..<300))
+    }
+
+    func testCutInAHiddenColumnIsNotMarked() throws {
+        let n = CSVDocument.maxColumns
+        let header = (0..<(n + 1)).map { "c\($0)" }.joined(separator: ",")
+        let row = (0..<n).map { _ in "v" }.joined(separator: ",") + "," + String(repeating: "y", count: 2 << 20)
+        let doc = try CSVDocument(source: CSVMemorySource(Array((header + "\n" + row + "\n").utf8)), delimiter: 0x2C)
+        doc.buildIndex()
+        XCTAssertEqual(doc.rows(0..<1), [Array(repeating: "v", count: n)])
+    }
+
+    func testCancelDuringTheLastHeaderScanReadStopsOpening() {
+        // The scan finds the header's end in its first read; cancellation arrives during it.
+        let source = CountingSource(Array("a,b\n1,2\n".utf8))
+        var checks = 0
+        XCTAssertThrowsError(try CSVDocument(source: source, delimiter: 0x2C, isCancelled: { checks += 1; return checks > 1 })) {
+            XCTAssertEqual($0 as? CSVDocumentError, .cancelled)
+        }
+    }
+
     // MARK: Das Commander review, round 3 (2026-12-07)
 
     func testUTF16PairSplitAcrossChunksIsKept() throws {
