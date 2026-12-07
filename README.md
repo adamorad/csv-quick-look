@@ -98,6 +98,15 @@ Launch **CSV Quick Look.app** at any time to adjust:
 | Auto-detect delimiter | On | Detects comma, tab, semicolon, or pipe. When off, comma is used. |
 | Max rows to display | 100,000 | Upper limit for the preview: rows beyond it are not shown, sorted or filtered. Large files open quickly whatever the value. |
 
+## Limitations
+
+- **Finder may use Apple's preview for `.csv`.** On current macOS, the system's own Quick Look generator for comma-separated text takes precedence over app extensions, and making CSV Quick Look the default app for `.csv` did not change that in our tests. `.tsv` and other types the system does not preview itself are not affected.
+- **At most 1,000 columns** are shown, filtered and sorted; the status bar says how many the file has.
+- **Long text is shortened.** The table carries the first 200 characters of each cell (hover for up to 2,000), and a row longer than 1 MB is shown cut off.
+- **UTF-16 files** are converted to UTF-8 in memory before any rows appear (up to about 1.5 times their size), so UTF-16 files over 256 MB are not previewed.
+- **Changes to the file while it is open** are not followed: if it shrinks, the preview says so and asks to reopen it; rows appended after opening appear only after reopening.
+- **Extreme files cost memory.** Rows are fetched about 4 MB at a time and the page keeps about 64 MB of rows besides those on screen, but every column of the rows on screen is drawn, so a screenful of very dense rows (say 1,000 columns of long text) can still take a few hundred MB in WebKit. Reaching a row far into a stretch of very long rows also means reading from the nearest indexed row (every 32nd), which can take a moment.
+
 ## How it works
 
 The extension is a standard `QLPreviewingController` backed by a `WKWebView`:
