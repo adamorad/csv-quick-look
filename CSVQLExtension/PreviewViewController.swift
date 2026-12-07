@@ -88,7 +88,11 @@ class PreviewViewController: NSViewController, QLPreviewingController {
 
             // Index the rest of the file, reporting progress to the page.
             document.buildIndex(isCancelled: { indexCancellation.isCancelled }) { status in
-                DispatchQueue.main.async { self?.indexDidProgress(status) }
+                DispatchQueue.main.async {
+                    // Progress queued before a newer request must not update its page.
+                    guard !indexCancellation.isCancelled else { return }
+                    self?.indexDidProgress(status)
+                }
             }
         }
     }

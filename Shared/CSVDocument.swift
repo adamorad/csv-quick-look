@@ -136,15 +136,18 @@ final class CSVDocument {
         self.indexChunkSize = max(1, indexChunkSize)
 
         let sample = source.read(offset: dataStart, count: 16 << 10)
+        let isWholeFile = dataStart + sample.count >= source.size
         let delim = delimiter ?? sample.withUnsafeBufferPointer {
-            CSVFormatDetector.detectDelimiter(in: $0, preferred: preferredDelimiter)
+            CSVFormatDetector.detectDelimiter(in: $0, isWholeFile: isWholeFile, preferred: preferredDelimiter)
         }
         self.delimiter = delim
         self.indexScanner = CSVRowBoundaryScanner(delimiter: delim, startOffset: dataStart)
         self.indexOffset = dataStart
 
         if let headerRange = Self.rowRanges(in: source, delimiter: delim, from: dataStart, skip: 0, count: 1).first {
-            let bytes = source.read(offset: headerRange.lowerBound, count: min(headerRange.count, Self.maxDisplayRowBytes))
+            // Read the whole header so that every column is counted, however long; only a
+            // bounded part of each name is decoded.
+            let bytes = source.read(offset: headerRange.lowerBound, count: headerRange.count)
             headers = bytes.withUnsafeBufferPointer { Self.fields(of: $0, delimiter: delim, maxLength: maxCellLength) }
         } else {
             headers = []
@@ -271,9 +274,16 @@ final class CSVDocument {
     }
 
     private func displayRow(at range: Range<Int>) -> [String] {
-        let count = min(range.count, Self.maxDisplayRowBytes)
-        let bytes = source.read(offset: range.lowerBound, count: count)
-        return bytes.withUnsafeBufferPointer { displayRow($0, cut: count < range.count) }
+        let cap = Self.maxDisplayRowBytes
+        // Two extra bytes show whether only the line break lies beyond the cap.
+        let bytes = source.read(offset: range.lowerBound, count: min(range.count, cap + 2))
+        return bytes.withUnsafeBufferPointer { buffer in
+            let onlyLineBreakBeyond = bytes.count == range.count
+                && buffer.dropFirst(min(cap, buffer.count)).allSatisfy { $0 == CSVByte.cr || $0 == CSVByte.lf }
+            guard buffer.count > cap, !onlyLineBreakBeyond else { return displayRow(buffer, cut: false) }
+            let head = CSVTextDecoder.withoutPartialCharacter(UnsafeBufferPointer(rebasing: buffer[0..<cap]))
+            return displayRow(head, cut: true)
+        }
     }
 
     /// - Parameter cut: `bytes` is only the start of the row; its last field is marked as
@@ -331,12 +341,15 @@ final class CSVDocument {
         }
         guard count > 0 else { return [] }
         while true {
+            let expected = min(chunkSize, max(0, source.size - position))
             let chunk = source.read(offset: position, count: chunkSize)
             let keepGoing = chunk.withUnsafeBufferPointer { scanner.feed($0, base: position, onRow: onRow) }
             if !keepGoing { return ranges }
             position += chunk.count
             if chunk.count < chunkSize {
-                scanner.finish(at: position, onRow: onRow)
+                // At the real end of the file the last row counts even without a line
+                // break; after a short read (the file shrank) it may be incomplete.
+                if chunk.count == expected { scanner.finish(at: position, onRow: onRow) }
                 return ranges
             }
         }
@@ -389,7 +402,7 @@ final class CSVDocument {
                 var index = 0
                 var value = ""
                 CSVRowParser.parseRow(bytes, delimiter: delim) { field in
-                    if index == col { value = Self.displayText(field, maxLength: 1_000) }
+                    if index == col { value = CSVTextDecoder.string(field) }
                     index += 1
                 }
                 keys.append(CSVSortKey(value))
@@ -431,8 +444,12 @@ final class CSVDocument {
         var rowNumber = 0
         var stopped = false
         while !stopped, !isCancelled() {
+            let expected = min(chunkSize, max(0, source.size - position))
             let chunk = source.read(offset: position, count: chunkSize)
             let atEnd = chunk.count < chunkSize
+            // A short read means the file shrank: its last row may be incomplete, so it is
+            // dropped, as the indexer does.
+            let shortRead = chunk.count < expected
             buffer.append(contentsOf: chunk)
             let chunkStart = position
             position += chunk.count
@@ -448,7 +465,7 @@ final class CSVDocument {
                 }
                 let fresh = UnsafeBufferPointer(rebasing: buf[(chunkStart - start)...])
                 scanner.feed(fresh, base: chunkStart, onRow: onRow)
-                if atEnd, !stopped { scanner.finish(at: position, onRow: onRow) }
+                if atEnd, !shortRead, !stopped { scanner.finish(at: position, onRow: onRow) }
             }
             if atEnd { break }
             // Keep only the unfinished row for the next round.
@@ -463,17 +480,18 @@ final class CSVDocument {
 ///
 /// Each character of the needle may appear in any of its byte spellings: lower or upper
 /// case, composed or decomposed. A field is searched in the encoding it is displayed in
-/// (see `CSVTextDecoder`): UTF-8 spellings in UTF-8 fields, Windows-1252 spellings in the
-/// others. Case mappings that change length, such as "ß" to "SS", are not matched, and
+/// (see `CSVTextDecoder.encoding(of:)`): UTF-8, Windows-1252 or ISO Latin-1. Case mappings that change length, such as "ß" to "SS", are not matched, and
 /// accents are significant.
 struct CSVTextMatcher {
     /// Per needle character, its possible byte spellings, longest first.
     private let utf8Spellings: [[[UInt8]]]
-    private let legacySpellings: [[[UInt8]]]
+    private let cp1252Spellings: [[[UInt8]]]
+    private let latin1Spellings: [[[UInt8]]]
     /// Both of the above, for the quick check on a raw row.
     private let anySpellings: [[[UInt8]]]
     private let firstUTF8: [Bool]
-    private let firstLegacy: [Bool]
+    private let firstCP1252: [Bool]
+    private let firstLatin1: [Bool]
     private let firstAny: [Bool]
     /// Escaped quotes (`""`) differ between a raw row and its fields, so the raw check is skipped.
     private let needleHasQuote: Bool
@@ -485,26 +503,26 @@ struct CSVTextMatcher {
     init?(_ needle: String) {
         guard !needle.isEmpty else { return nil }
         var utf8: [[[UInt8]]] = []
-        var legacy: [[[UInt8]]] = []
+        var cp1252: [[[UInt8]]] = []
+        var latin1: [[[UInt8]]] = []
         var any: [[[UInt8]]] = []
         for c in needle {
             // Collect bytes, not Strings: Swift treats composed and decomposed forms as equal.
             var u = Set<[UInt8]>()
+            var w = Set<[UInt8]>()
             var l = Set<[UInt8]>()
             for cased in [String(c), String(c).lowercased(), String(c).uppercased()] {
                 for form in [cased.precomposedStringWithCanonicalMapping, cased.decomposedStringWithCanonicalMapping] {
                     u.insert(Array(form.utf8))
-                    if c.isASCII {
-                        l.insert(Array(form.utf8))
-                    } else if let data = form.data(using: .windowsCP1252) {
-                        l.insert(Array(data))
-                    }
+                    if let data = form.data(using: .windowsCP1252) { w.insert(Array(data)) }
+                    if let data = form.data(using: .isoLatin1) { l.insert(Array(data)) }
                 }
             }
             func sorted(_ s: Set<[UInt8]>) -> [[UInt8]] { s.filter { !$0.isEmpty }.sorted { $0.count > $1.count } }
             utf8.append(sorted(u))
-            legacy.append(sorted(l))
-            any.append(sorted(u.union(l)))
+            cp1252.append(sorted(w))
+            latin1.append(sorted(l))
+            any.append(sorted(u.union(w).union(l)))
         }
         func firstBytes(_ spellings: [[[UInt8]]]) -> [Bool] {
             var first = [Bool](repeating: false, count: 256)
@@ -512,10 +530,12 @@ struct CSVTextMatcher {
             return first
         }
         utf8Spellings = utf8
-        legacySpellings = legacy
+        cp1252Spellings = cp1252
+        latin1Spellings = latin1
         anySpellings = any
         firstUTF8 = firstBytes(utf8)
-        firstLegacy = firstBytes(legacy)
+        firstCP1252 = firstBytes(cp1252)
+        firstLatin1 = firstBytes(latin1)
         firstAny = firstBytes(any)
         needleHasQuote = needle.utf8.contains(CSVByte.quote)
     }
@@ -527,9 +547,11 @@ struct CSVTextMatcher {
 
     /// Whether the (unescaped) field contains the needle.
     mutating func matchesField(_ field: UnsafeBufferPointer<UInt8>) -> Bool {
-        CSVTextDecoder.isUTF8(field)
-            ? find(in: field, utf8Spellings, firstUTF8)
-            : find(in: field, legacySpellings, firstLegacy)
+        switch CSVTextDecoder.encoding(of: field) {
+        case .utf8: return find(in: field, utf8Spellings, firstUTF8)
+        case .windows1252: return find(in: field, cp1252Spellings, firstCP1252)
+        case .latin1: return find(in: field, latin1Spellings, firstLatin1)
+        }
     }
 
     private mutating func find(in haystack: UnsafeBufferPointer<UInt8>, _ spellings: [[[UInt8]]], _ first: [Bool]) -> Bool {

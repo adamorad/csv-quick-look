@@ -256,7 +256,7 @@ final class CSVDocumentTests: XCTestCase {
         source.largestRead = 0
         XCTAssertEqual(doc.rows(0..<2), [["xxxxxxxxxx…", "…"], ["short", "row"]])
         XCTAssertEqual(doc.rows(in: view, 0..<1), [["xxxxxxxxxx…", "…"]])
-        XCTAssertLessThanOrEqual(source.largestRead, CSVDocument.maxDisplayRowBytes)
+        XCTAssertLessThanOrEqual(source.largestRead, CSVDocument.maxDisplayRowBytes + 2) // +2: is only the line break beyond?
         // A long cell cut between the bytes of a character keeps valid text.
         let emoji = try document("a\na" + String(repeating: "😀", count: 10) + "\n", maxCell: 3)
         XCTAssertEqual(allRows(emoji), [["a😀😀…"]])
@@ -269,6 +269,57 @@ final class CSVDocumentTests: XCTestCase {
         doc.buildIndex()
         XCTAssertTrue(doc.indexStatus.sourceChanged)
         XCTAssertTrue(doc.indexStatus.isComplete)
+    }
+
+    // MARK: Review findings, round 2 (2026-12-07)
+
+    func testDelimiterTiesGoToTheCandidateWithMoreFields() throws {
+        XCTAssertEqual(try document("name, title;age;city\nDoe, Jane;42;Paris\n").delimiter, 0x3B)
+        // The last row of a small file counts even without a final line break.
+        XCTAssertEqual(try document("label, wording;z\nitem;value").delimiter, 0x3B)
+    }
+
+    func testSortUsesWholeValues() throws {
+        let prefix = String(repeating: "a", count: 1_000)
+        let doc = try document("v\n\(prefix)z\n\(prefix)b\n")
+        XCTAssertEqual(doc.makeView(filter: "", sortColumn: 0, ascending: true)?.rowIDs, [1, 0])
+    }
+
+    func testVeryLongHeaderKeepsAllColumns() throws {
+        let header = String(repeating: "x", count: 1 << 20) + ",tail\n"
+        let doc = try document(header + "left,RIGHT\n", delimiter: 0x2C, maxCell: 10)
+        XCTAssertEqual(doc.headers, ["xxxxxxxxxx…", "tail"])
+        XCTAssertEqual(allRows(doc), [["left", "RIGHT"]])
+    }
+
+    func testQueriesIgnoreTheIncompleteRowOfAShrunkFile() throws {
+        let source = CountingSource(Array("a,b\nx,2\nx,4\n".utf8))
+        let doc = try CSVDocument(source: source)
+        source.truncate(to: 10)
+        doc.buildIndex()
+        XCTAssertEqual(doc.indexStatus.rowCount, 1)
+        XCTAssertEqual(doc.makeView(filter: "x", sortColumn: nil, ascending: true)?.rowIDs, [0])
+    }
+
+    func testRowCutAtTheReadLimitKeepsValidText() throws {
+        let cap = CSVDocument.maxDisplayRowBytes
+        // The cut falls inside "é": the partial character is dropped, not shown as "Ã".
+        let cut = try document("a,b,c\n" + String(repeating: "x", count: cap - 2) + ",éclair,tail\n", maxCell: 10)
+        XCTAssertEqual(cut.rows(0..<1), [["xxxxxxxxxx…", "…", "…"]])
+        // Only the line break lies beyond the limit: the row is complete.
+        let exact = try document("a\n" + String(repeating: "y", count: cap) + "\r\nz\n")
+        let row = exact.rows(0..<1)
+        XCTAssertEqual(row.first?.first?.count, cap)
+        XCTAssertEqual(row.first?.first?.last, "y")
+    }
+
+    func testSearchUsesLatin1WhenWindows1252CannotDecode() throws {
+        // 0x81 is undefined in Windows-1252, so this field is shown as ISO Latin-1:
+        // 0x80 is a control character there, not "€".
+        let bytes: [UInt8] = Array("a\n".utf8) + [0x81, 0x80] + Array("\ncaf".utf8) + [0xE9, 0x81] + Array("\n".utf8)
+        let doc = try document(bytes)
+        XCTAssertEqual(doc.makeView(filter: "€", sortColumn: nil, ascending: true)?.rowIDs, [])
+        XCTAssertEqual(doc.makeView(filter: "É", sortColumn: nil, ascending: true)?.rowIDs, [1])
     }
 
     // MARK: Agreement with the original parser

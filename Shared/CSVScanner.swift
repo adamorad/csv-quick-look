@@ -223,44 +223,46 @@ enum CSVRowParser {
 /// Windows-1252, then ISO Latin-1. Deciding per field means a stray Latin-1 byte late
 /// in an otherwise UTF-8 file only affects that cell.
 enum CSVTextDecoder {
+    /// The encoding a field is shown in.
+    enum FieldEncoding { case utf8, windows1252, latin1 }
+
     static func string(_ bytes: UnsafeBufferPointer<UInt8>) -> String {
         if bytes.isEmpty { return "" }
-        var ascii = true
-        for b in bytes where b >= 0x80 {
-            ascii = false
-            break
-        }
-        if ascii { return String(decoding: bytes, as: UTF8.self) }
+        if isASCII(bytes) { return String(decoding: bytes, as: UTF8.self) }
         if let s = String(bytes: bytes, encoding: .utf8) { return s }
         if let s = String(bytes: bytes, encoding: .windowsCP1252) { return s }
         return String(bytes: bytes, encoding: .isoLatin1) ?? String(decoding: bytes, as: UTF8.self)
     }
 
-    /// Whether `string(_:)` decodes these bytes as UTF-8 (ASCII included).
-    static func isUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
-        var ascii = true
-        for b in bytes where b >= 0x80 {
-            ascii = false
-            break
-        }
-        return ascii || String(bytes: bytes, encoding: .utf8) != nil
+    /// The encoding `string(_:)` uses for these bytes (ASCII counts as UTF-8).
+    static func encoding(of bytes: UnsafeBufferPointer<UInt8>) -> FieldEncoding {
+        if isASCII(bytes) || String(bytes: bytes, encoding: .utf8) != nil { return .utf8 }
+        return String(bytes: bytes, encoding: .windowsCP1252) != nil ? .windows1252 : .latin1
+    }
+
+    static func isASCII(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        for b in bytes where b >= 0x80 { return false }
+        return true
     }
 
     /// The first `maxBytes` bytes of `bytes`, shortened so that a UTF-8 character is not cut.
     static func prefix(_ bytes: UnsafeBufferPointer<UInt8>, maxBytes: Int) -> UnsafeBufferPointer<UInt8> {
         guard bytes.count > maxBytes else { return bytes }
-        var end = maxBytes
+        return withoutPartialCharacter(UnsafeBufferPointer(rebasing: bytes[0..<maxBytes]))
+    }
+
+    /// `bytes` without a UTF-8 character that is cut off at its end.
+    static func withoutPartialCharacter(_ bytes: UnsafeBufferPointer<UInt8>) -> UnsafeBufferPointer<UInt8> {
+        let n = bytes.count
         // Back up over continuation bytes to the start of the last character, and drop it
         // if it does not fit completely.
         var back = 0
-        while back < 3, end - back - 1 >= 0, bytes[end - back - 1] & 0xC0 == 0x80 { back += 1 }
-        let lead = end - back - 1
-        if lead >= 0 {
-            let b = bytes[lead]
-            let length = b < 0x80 ? 1 : (b >= 0xF0 ? 4 : (b >= 0xE0 ? 3 : (b >= 0xC0 ? 2 : 1)))
-            if length > back + 1 { end = lead }
-        }
-        return UnsafeBufferPointer(rebasing: bytes[0..<end])
+        while back < 3, n - back - 1 >= 0, bytes[n - back - 1] & 0xC0 == 0x80 { back += 1 }
+        let lead = n - back - 1
+        guard lead >= 0 else { return bytes }
+        let b = bytes[lead]
+        let length = b < 0x80 ? 1 : (b >= 0xF0 ? 4 : (b >= 0xE0 ? 3 : (b >= 0xC0 ? 2 : 1)))
+        return length > back + 1 ? UnsafeBufferPointer(rebasing: bytes[0..<lead]) : bytes
     }
 }
 
@@ -272,18 +274,22 @@ enum CSVFormatDetector {
     /// For each candidate the sample is split into rows and fields with the normal quoting
     /// rules. A candidate scores one point for every row with as many fields as the first
     /// row, provided the first row has at least two. The highest score wins; ties go to
-    /// `preferred` (e.g. tab for a `.tsv` file), then to the earlier candidate. A sample that
-    /// no candidate splits gives `preferred`, or a comma.
+    /// `preferred` (e.g. tab for a `.tsv` file), then to the candidate giving more fields,
+    /// then to the earlier candidate. A sample that no candidate splits gives `preferred`,
+    /// or a comma.
+    /// - Parameter isWholeFile: the sample ends where the file ends, so its last row is complete.
     static func detectDelimiter(
-        in sample: UnsafeBufferPointer<UInt8>, preferred: UInt8? = nil, maxRows: Int = 100
+        in sample: UnsafeBufferPointer<UInt8>, isWholeFile: Bool = false, preferred: UInt8? = nil,
+        maxRows: Int = 100
     ) -> UInt8 {
-        var best: (score: Int, delimiter: UInt8)?
-        let order = preferred.map { p in [p] + delimiterCandidates.filter { $0 != p } } ?? delimiterCandidates
-        for candidate in order {
+        // Ranked by score, then by being preferred, then by field count.
+        var best: (score: Int, preferred: Bool, fields: Int, delimiter: UInt8)?
+        for candidate in delimiterCandidates {
             var rows: [Range<Int>] = []
             var scanner = CSVRowBoundaryScanner(delimiter: candidate, startOffset: 0)
-            scanner.feed(sample, base: 0) { rows.append($0); return rows.count < maxRows }
-            if rows.isEmpty { scanner.finish(at: sample.count) { rows.append($0); return true } }
+            let stopped = !scanner.feed(sample, base: 0) { rows.append($0); return rows.count < maxRows }
+            // The last row counts if it is complete (the file ends there) or if it is the only one.
+            if !stopped, isWholeFile || rows.isEmpty { scanner.finish(at: sample.count) { rows.append($0); return true } }
             var expected = 0
             var score = 0
             for (i, r) in rows.enumerated() {
@@ -295,7 +301,13 @@ enum CSVFormatDetector {
                 }
                 if fields == expected { score += 1 }
             }
-            if score > 0, score > (best?.score ?? 0) { best = (score, candidate) }
+            guard score > 0 else { continue }
+            let entry = (score, candidate == preferred, expected, candidate)
+            if let b = best {
+                if (entry.0, entry.1 ? 1 : 0, entry.2) > (b.score, b.preferred ? 1 : 0, b.fields) { best = entry }
+            } else {
+                best = entry
+            }
         }
         return best?.delimiter ?? preferred ?? delimiterCandidates[0]
     }
