@@ -71,7 +71,9 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                 return
             }
             document.indexNextChunk()
-            let firstRows = document.rows(0..<min(Self.pageSize, maxRows))
+            let firstPage = document.pageRows(0..<min(Self.pageSize, maxRows))
+            // Long rows make smaller pages, so that each page stays about the same size.
+            let pageSize = firstPage.cut ? max(1, firstPage.rows.count) : Self.pageSize
             let status = document.indexStatus
 
             DispatchQueue.main.async {
@@ -84,7 +86,8 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                 self.views = [:]
                 self.latestStatus = status
                 self.pendingInitScript = self.initScript(
-                    document: document, firstRows: firstRows, status: status, fileName: url.lastPathComponent)
+                    document: document, firstPage: firstPage, pageSize: pageSize, status: status,
+                    fileName: url.lastPathComponent)
                 self.loadHTML()
                 handler(nil)
             }
@@ -112,18 +115,20 @@ class PreviewViewController: NSViewController, QLPreviewingController {
     }
 
     private func initScript(
-        document: CSVDocument, firstRows: [[String]], status: CSVDocument.IndexStatus, fileName: String
+        document: CSVDocument, firstPage: (rows: [[String]], cut: Bool), pageSize: Int,
+        status: CSVDocument.IndexStatus, fileName: String
     ) -> String? {
         let isDark = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let config: [String: Any] = [
             "headers": document.headers,
             "totalColumns": document.totalColumnCount,
-            "rows": firstRows,
+            "rows": firstPage.rows,
+            "firstPageCut": firstPage.cut,
             "status": Self.statusObject(status),
             "isDark": isDark,
             "fileName": fileName,
             "maxRows": maxRows,
-            "pageSize": Self.pageSize,
+            "pageSize": pageSize,
         ]
         guard
             let data = try? JSONSerialization.data(withJSONObject: config),
@@ -195,12 +200,17 @@ class PreviewViewController: NSViewController, QLPreviewingController {
             let maxRows = self.maxRows
             readQueue.async { [weak self] in
                 var result: [String: Any] = ["view": viewID, "start": start]
+                // A page of long rows can come back cut; the page asks for the rest.
                 if let view {
-                    let range = start..<min(start + count, view.count)
-                    result["rows"] = document.rows(in: view, range)
-                    result["ids"] = range.isEmpty ? [] : view.rowIDs[range].map { Int($0) }
+                    let range = max(0, min(start, view.count))..<max(0, min(start + count, view.count))
+                    let page = document.pageRows(in: view, range)
+                    result["rows"] = page.rows
+                    result["more"] = page.cut
+                    result["ids"] = view.rowIDs[range.prefix(page.rows.count)].map { Int($0) }
                 } else {
-                    result["rows"] = document.rows(start..<min(start + count, maxRows))
+                    let page = document.pageRows(start..<max(start, min(start + count, maxRows)))
+                    result["rows"] = page.rows
+                    result["more"] = page.cut
                 }
                 DispatchQueue.main.async { [weak self] in
                     reply(result, nil)

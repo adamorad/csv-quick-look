@@ -10,6 +10,7 @@ var HEADER_H = 32;           // px; must match CSS --header-height
 var BUFFER_ROWS = 10;        // rows rendered above and below the visible ones
 var MAX_SCROLL_PX = 8000000; // stay well under WebKit's element height limit
 var CACHE_PAGES = 40;
+var CACHE_CHARS = 32000000;  // characters kept in cached pages (about 64 MB)
 var MAX_TEXT = 300;          // characters drawn per cell; the tooltip shows the rest
 
 var colCount = 0;
@@ -29,7 +30,8 @@ var filterText = '';
 var queryBusy = '';          // '', 'Filtering…' or 'Sorting…'
 var querySeq = 0;
 
-var cache = new Map();       // "view:page" -> { rows, ids }, in least-recently-used order
+var cache = new Map();       // "view:page" -> { rows, ids, fetchedAt, partial, chars }, least recently used first
+var windowPages = { view: 0, first: 0, last: -1 }; // pages the rendered rows need; never evicted
 var inFlight = new Set();
 var renderKey = '';
 var rafPending = false;
@@ -47,7 +49,7 @@ function initTable(cfg) {
   pageSize = cfg.pageSize;
   maxRows = cfg.maxRows;
   applyStatus(cfg.status);
-  storePage(0, 0, cfg.rows, null, fileRows);
+  storePage(0, 0, cfg.rows, null, fileRows, !!cfg.firstPageCut);
 
   buildHeader(cfg.headers);
 
@@ -113,11 +115,40 @@ function rowCount() {
 
 function cacheKey(view, page) { return view + ':' + page; }
 
-function storePage(view, page, rows, ids, fetchedAt) {
+// `partial`: Swift cut the page short because its rows are long; the rest is fetched
+// when it is scrolled into sight.
+function storePage(view, page, rows, ids, fetchedAt, partial, chars) {
   var key = cacheKey(view, page);
   cache.delete(key);
-  cache.set(key, { rows: rows, ids: ids, fetchedAt: fetchedAt });
-  while (cache.size > CACHE_PAGES) cache.delete(cache.keys().next().value);
+  if (chars === undefined) chars = pageChars(rows);
+  cache.set(key, { rows: rows, ids: ids, fetchedAt: fetchedAt, partial: partial, chars: chars });
+  evictPages();
+}
+
+function pageChars(rows) {
+  var n = 0;
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    for (var j = 0; j < r.length; j++) n += r[j].length;
+  }
+  return n;
+}
+
+// Drops least recently used pages beyond the page and character limits, except those the
+// rendered rows need.
+function evictPages() {
+  var total = 0;
+  cache.forEach(function(e) { total += e.chars; });
+  var size = cache.size;
+  var keys = Array.from(cache.keys());
+  for (var i = 0; i < keys.length && (size > CACHE_PAGES || total > CACHE_CHARS); i++) {
+    var parts = keys[i].split(':');
+    var v = Number(parts[0]), p = Number(parts[1]);
+    if (v === windowPages.view && p >= windowPages.first && p <= windowPages.last) continue;
+    total -= cache.get(keys[i]).chars;
+    cache.delete(keys[i]);
+    size--;
+  }
 }
 
 // Returns { cells, number } for row `i` of the current view, or null if not loaded yet.
@@ -130,18 +161,31 @@ function getRow(i) {
   return { cells: entry.rows[k], number: entry.ids ? entry.ids[k] + 1 : i + 1 };
 }
 
+// Fetches the rows of `page` that are not cached yet (all of them, or the rest of a page
+// that was cut short or fetched while the index was shorter).
 function requestPage(page) {
   var view = viewId;
   var key = cacheKey(view, page);
   if (inFlight.has(key)) return;
   inFlight.add(key);
   var knownRows = fileRows;
+  var had = cache.get(key);
+  var have = had ? had.rows.length : 0;
   window.webkit.messageHandlers.csv.postMessage({
-    op: 'rows', view: view, start: page * pageSize, count: pageSize
+    op: 'rows', view: view, start: page * pageSize + have, count: pageSize - have
   }).then(function(reply) {
     inFlight.delete(key);
     if (!reply || reply.stale) return;
-    storePage(reply.view, page, reply.rows, reply.ids || null, knownRows);
+    var cur = cache.get(key);
+    var rows = reply.rows, ids = reply.ids || null, chars;
+    if (have > 0) {
+      // Only extend the rows this request continued from; otherwise the next render asks again.
+      if (!cur || cur.rows.length !== have) return;
+      chars = cur.chars + pageChars(rows);
+      rows = cur.rows.concat(rows);
+      ids = cur.ids && ids ? cur.ids.concat(ids) : null;
+    }
+    storePage(reply.view, page, rows, ids, knownRows, !!reply.more, chars);
     if (reply.view === viewId) render();
   }, function() {
     inFlight.delete(key);
@@ -215,16 +259,17 @@ function render() {
   document.getElementById('top-spacer').style.height = top + 'px';
   document.getElementById('bottom-spacer').style.height = bottom + 'px';
 
-  // Fetch any pages this window needs.
+  // Fetch any rows this window needs.
   var missing = false;
+  windowPages = { view: viewId, first: Math.floor(start / pageSize), last: Math.floor(Math.max(start, end - 1) / pageSize) };
   for (var pg = Math.floor(start / pageSize); pg * pageSize < end; pg++) {
     var entry = cache.get(cacheKey(viewId, pg));
     if (entry) {
-      storePage(viewId, pg, entry.rows, entry.ids, entry.fetchedAt); // mark as recently used
-      // A page fetched while the index was shorter may lack rows indexed since.
-      if (entry.rows.length < Math.min(pageSize, n - pg * pageSize)) {
+      storePage(viewId, pg, entry.rows, entry.ids, entry.fetchedAt, entry.partial, entry.chars); // mark as recently used
+      if (entry.rows.length < Math.min(pageSize, end - pg * pageSize)) {
         missing = true;
-        if (viewId === 0 && fileRows > entry.fetchedAt) requestPage(pg);
+        // The rest of a page cut short, or rows indexed since the page was fetched.
+        if (entry.partial || (viewId === 0 && fileRows > entry.fetchedAt)) requestPage(pg);
       }
     } else {
       missing = true;

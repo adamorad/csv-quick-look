@@ -105,6 +105,9 @@ final class CSVDocument {
     /// wide the header is (short rows are padded to the column count).
     static let maxColumns = 1_000
 
+    /// Default limit on the file bytes behind one page of rows (see `pageRows`).
+    static let maxPageBytes = 4 << 20
+
     /// Bytes read at a time while converting a UTF-16 file, between cancellation checks.
     static let openChunkSize = 4 << 20
 
@@ -220,12 +223,13 @@ final class CSVDocument {
         let headerRanges = Self.rowRanges(
             in: source, delimiter: delim, from: dataStart, skip: 0, count: 1,
             isCancelled: isCancelled, onCancel: { headerCancelled = true })
-        if headerCancelled { throw CSVDocumentError.cancelled }
+        if headerCancelled || isCancelled() { throw CSVDocumentError.cancelled }
         if let headerRange = headerRanges.first {
             // Read the whole header so that every column is counted, however long; only a
             // bounded part of each name is decoded.
-            if isCancelled() { throw CSVDocumentError.cancelled }
             let bytes = source.read(offset: headerRange.lowerBound, count: headerRange.count)
+            // A short read would hide columns; the file changed since it was scanned.
+            if bytes.count < headerRange.count { throw CSVDocumentError.fileChanged }
             (headers, totalColumnCount) = bytes.withUnsafeBufferPointer {
                 Self.fields(of: $0, delimiter: delim, maxLength: maxCellLength, maxFields: Self.maxColumns)
             }
@@ -324,6 +328,21 @@ final class CSVDocument {
     ///
     /// `isCancelled` is checked between reads; a cancelled call returns `[]`.
     func rows(_ range: Range<Int>, isCancelled: () -> Bool = { false }) -> [[String]] {
+        pageRows(range, maxBytes: .max, isCancelled: isCancelled).rows
+    }
+
+    /// Rows of a filtered or sorted view, by position in the view.
+    func rows(in view: CSVRowView, _ range: Range<Int>) -> [[String]] {
+        pageRows(in: view, range, maxBytes: .max).rows
+    }
+
+    /// Like `rows(_:)`, but stops once the rows read add up to more than `maxBytes` of the
+    /// file (at least one row is returned), so that a page of rows stays small however
+    /// long its rows are. `cut` is true if rows were left out for that reason; ask for
+    /// the rest in another call.
+    func pageRows(
+        _ range: Range<Int>, maxBytes: Int = CSVDocument.maxPageBytes, isCancelled: () -> Bool = { false }
+    ) -> (rows: [[String]], cut: Bool) {
         lock.lock()
         let available = max(0, fileRowCount - 1)
         let lo = max(0, min(range.lowerBound, available))
@@ -332,26 +351,28 @@ final class CSVDocument {
         let checkpointIndex = firstFileRow / checkpointStride
         let start = lo < hi ? checkpoints[checkpointIndex] : 0
         lock.unlock()
-        guard lo < hi else { return [] }
+        guard lo < hi else { return ([], false) }
 
-        let ranges = Self.rowRanges(
+        let allRanges = Self.rowRanges(
             in: source, delimiter: delimiter, from: start,
             skip: firstFileRow - checkpointIndex * checkpointStride, count: hi - lo,
             isCancelled: isCancelled, onShortRead: { noteSourceChanged() })
-        guard let first = ranges.first, let last = ranges.last, !isCancelled() else { return [] }
+        let ranges = Self.budgetPrefix(allRanges, maxBytes: maxBytes)
+        let cut = ranges.count < allRanges.count
+        guard let first = ranges.first, let last = ranges.last, !isCancelled() else { return ([], false) }
         let spanLength = last.upperBound - first.lowerBound
         guard spanLength <= Self.maxDisplayRowBytes else {
             // Some rows are very long: read each one separately, cut to a bounded size.
             var out: [[String]] = []
             for r in ranges {
-                if isCancelled() { return [] }
+                if isCancelled() { return ([], false) }
                 out.append(displayRow(at: r))
             }
-            return out
+            return (out, cut)
         }
         let span = source.read(offset: first.lowerBound, count: spanLength)
         if span.count < spanLength { noteSourceChanged() }
-        return span.withUnsafeBufferPointer { buffer in
+        let rows = span.withUnsafeBufferPointer { buffer in
             // After a short read (the file shrank) rows that were not read in full are left out.
             ranges.prefix { $0.upperBound - first.lowerBound <= buffer.count }.map { r in
                 let lo = r.lowerBound - first.lowerBound
@@ -359,13 +380,30 @@ final class CSVDocument {
                 return displayRow(UnsafeBufferPointer(rebasing: buffer[lo..<hi]), cut: false)
             }
         }
+        return (rows, cut)
     }
 
-    /// Rows of a filtered or sorted view, by position in the view.
-    func rows(in view: CSVRowView, _ range: Range<Int>) -> [[String]] {
+    /// Like `rows(in:_:)`, limited to about `maxBytes` of the file as `pageRows(_:)` is.
+    func pageRows(
+        in view: CSVRowView, _ range: Range<Int>, maxBytes: Int = CSVDocument.maxPageBytes
+    ) -> (rows: [[String]], cut: Bool) {
         let lo = max(0, min(range.lowerBound, view.count))
         let hi = max(lo, min(range.upperBound, view.count))
-        return (lo..<hi).map { displayRow(at: view.byteRanges[$0]) }
+        let all = Array(view.byteRanges[lo..<hi])
+        let ranges = Self.budgetPrefix(all, maxBytes: maxBytes)
+        return (ranges.map { displayRow(at: $0) }, ranges.count < all.count)
+    }
+
+    /// The leading rows whose displayed bytes add up to at most `maxBytes`; at least one.
+    private static func budgetPrefix(_ ranges: [Range<Int>], maxBytes: Int) -> ArraySlice<Range<Int>> {
+        var total = 0
+        var n = 0
+        for r in ranges {
+            total += min(r.count, maxDisplayRowBytes)
+            if n > 0, total > maxBytes { break }
+            n += 1
+        }
+        return ranges.prefix(n)
     }
 
     private func displayRow(at range: Range<Int>) -> [String] {

@@ -492,6 +492,63 @@ final class CSVDocumentTests: XCTestCase {
         XCTAssertEqual(doc.rows(1..<2), [["z", "2"]])
     }
 
+    // MARK: Das Commander review, round 5 (2026-12-07)
+
+    func testPagesStayWithinTheirByteBudget() throws {
+        // 300 rows of about 100 KiB each: 30 MiB if a page of 200 were read at once.
+        let cell = String(repeating: "d", count: 100)
+        let row = Array(repeating: cell, count: 1_000).joined(separator: ",")
+        let header = (0..<1_000).map { "c\($0)" }.joined(separator: ",")
+        let csv = header + "\n" + (0..<300).map { "\($0)" + row.dropFirst(3) }.joined(separator: "\n") + "\n"
+        let doc = try CSVDocument(source: CSVMemorySource(Array(csv.utf8)), delimiter: 0x2C)
+        doc.buildIndex()
+        let budget = 1 << 20
+        let first = doc.pageRows(0..<200, maxBytes: budget)
+        XCTAssertTrue(first.cut)
+        XCTAssertEqual(first.rows.count, budget / (row.utf8.count + 1))
+        // The rest follows in further calls, in order.
+        var all = first.rows
+        while all.count < 200 {
+            let next = doc.pageRows(all.count..<200, maxBytes: budget)
+            XCTAssertFalse(next.rows.isEmpty)
+            all += next.rows
+        }
+        XCTAssertEqual(all, doc.rows(0..<200))
+        // A single row larger than the budget still comes back.
+        XCTAssertEqual(doc.pageRows(5..<6, maxBytes: 10).rows.count, 1)
+        // Views are limited the same way.
+        let view = try XCTUnwrap(doc.makeView(filter: "", sortColumn: 0, ascending: false))
+        let viewPage = doc.pageRows(in: view, 0..<200, maxBytes: budget)
+        XCTAssertTrue(viewPage.cut)
+        XCTAssertEqual(viewPage.rows, Array(doc.rows(in: view, 0..<viewPage.rows.count)))
+        XCTAssertFalse(doc.pageRows(0..<3).cut)
+    }
+
+    func testShortHeaderReadIsReportedNotHidden() {
+        final class ShortOnce: CSVByteSource {
+            let bytes = Array("alpha,beta,gamma\n1,2,3\n".utf8)
+            var size: Int { bytes.count }
+            var reads = 0
+            func read(offset: Int, count: Int) -> [UInt8] {
+                reads += 1
+                let lo = min(offset, bytes.count)
+                // Reads: byte-order mark, sample, header scan, then the whole header (short).
+                let hi = reads == 4 ? min(lo + 6, bytes.count) : min(offset + count, bytes.count)
+                return Array(bytes[lo..<hi])
+            }
+        }
+        XCTAssertThrowsError(try CSVDocument(source: ShortOnce(), delimiter: 0x2C)) {
+            XCTAssertEqual($0 as? CSVDocumentError, .fileChanged)
+        }
+    }
+
+    func testCancelDuringTheScanOfABlankFileStopsOpening() {
+        var checks = 0
+        XCTAssertThrowsError(try CSVDocument(source: CSVMemorySource([]), delimiter: 0x2C, isCancelled: { checks += 1; return checks > 1 })) {
+            XCTAssertEqual($0 as? CSVDocumentError, .cancelled)
+        }
+    }
+
     // MARK: Das Commander review, round 4 (2026-12-07)
 
     func testWideHeaderShowsBoundedColumns() throws {
