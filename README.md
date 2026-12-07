@@ -100,7 +100,7 @@ Launch **CSV Quick Look.app** at any time to adjust:
 
 ## Limitations
 
-- **Finder may use Apple's preview for `.csv`.** On current macOS, the system's own Quick Look generator for comma-separated text takes precedence over app extensions, and making CSV Quick Look the default app for `.csv` did not change that in our tests. `.tsv` and other types the system does not preview itself are not affected.
+- **Finder may show its own preview instead.** On current macOS, the system's Quick Look generator for comma-separated text takes precedence over app extensions, and making CSV Quick Look the default app for `.csv` did not change that in our tests. In the same tests Finder also showed a `.tsv` file as plain text, although a Quick Look panel opened by another app used this extension for it.
 - **At most 1,000 columns** are shown, filtered and sorted; the status bar says how many the file has.
 - **Long text is shortened.** The table carries the first 200 characters of each cell (hover for up to 2,000), and a row longer than 1 MB is shown cut off.
 - **UTF-16 files** are converted to UTF-8 in memory before any rows appear (up to about 1.5 times their size), so UTF-16 files over 256 MB are not previewed.
