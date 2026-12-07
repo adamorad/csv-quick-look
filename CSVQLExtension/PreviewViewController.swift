@@ -123,7 +123,6 @@ class PreviewViewController: NSViewController, QLPreviewingController {
             "headers": document.headers,
             "totalColumns": document.totalColumnCount,
             "rows": firstPage.rows,
-            "firstPageCut": firstPage.cut,
             "status": Self.statusObject(status),
             "isDark": isDark,
             "fileName": fileName,
@@ -208,17 +207,15 @@ class PreviewViewController: NSViewController, QLPreviewingController {
             let maxRows = self.maxRows
             readQueue.async { [weak self] in
                 var result: [String: Any] = ["view": viewID, "start": start]
-                // A page of long rows can come back cut; the page asks for the rest.
+                // Long rows can make fewer rows come back; the page asks for the rest.
                 if let view {
                     let range = max(0, min(start, view.count))..<max(0, min(start + count, view.count))
                     let page = document.pageRows(in: view, range)
                     result["rows"] = page.rows
-                    result["more"] = page.cut
                     result["ids"] = view.rowIDs[range.prefix(page.rows.count)].map { Int($0) }
                 } else {
                     let page = document.pageRows(start..<max(start, min(start + count, maxRows)))
                     result["rows"] = page.rows
-                    result["more"] = page.cut
                 }
                 DispatchQueue.main.async { [weak self] in
                     reply(result, nil)

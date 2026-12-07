@@ -125,6 +125,7 @@ csv-quick-look/
 │       ├── style.css                 # Light + dark themes
 │       └── table.js                  # Virtual scroll, sort, filter
 ├── Tests/CSVCoreTests/               # Parser and document tests (`swift test`)
+├── Tests/js/table.test.js           # Row fetching and cache of table.js (`node Tests/js/table.test.js`)
 ├── Package.swift                     # Builds Shared/ on its own for the tests
 └── project.yml                       # XcodeGen spec
 ```
@@ -133,7 +134,7 @@ csv-quick-look/
 
 Pull requests are welcome. Open an issue first for significant changes.
 
-Run the parser tests with `swift test`. After adding or removing source files, regenerate the Xcode project with `xcodegen generate`.
+Run the parser tests with `swift test`, and the tests of the page's row fetching with `node Tests/js/table.test.js`. After adding or removing source files, regenerate the Xcode project with `xcodegen generate`.
 
 The JS/CSS frontend can be iterated without rebuilding the Swift target — edit the files in `CSVQLExtension/Resources/` and reload the QuickLook preview.
 

@@ -14,8 +14,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - If the file shrinks or is rewritten shorter while its preview is open, the preview notices when a read comes up short, says so and asks to reopen it, instead of showing rows that may no longer be in the file. Content appended to the file after it was opened appears only after reopening
 - UTF-16 files are converted a piece at a time, using about half the memory they did before; UTF-16 files larger than 256 MB are not previewed, since they have to be converted whole before any rows can be shown
 - Only the first 1,000 columns of a very wide file are shown, filtered and sorted, and the preview says how many columns the file has; each page of rows stays small however wide the header is
-- Pages of rows are limited to about 4 MB of the file, and the page keeps at most about 64 MB of rows in its cache, so files with very long rows no longer make the preview use hundreds of megabytes; pages of long rows hold fewer rows, and long rows are fetched a few at a time as they scroll into sight
-- A file whose header could not be read in full while opening (because it changed) is reported as changed, rather than shown with columns missing
+- Rows are fetched in ranges limited to about 4 MB of the file, and the page keeps at most about 64 MB of rows besides those on screen, so files with very long rows no longer make the preview use hundreds of megabytes or read the same rows again and again; long rows are fetched a few at a time as they scroll into sight
+- A file that cannot be read in full while it is being opened (because it changed) is reported as changed, rather than shown with columns missing
 
 ### Fixed
 - The preview page (`preview.html`, `table.js`, `style.css`) is now bundled in the extension: `project.yml` listed it under a `resources:` key that XcodeGen ignores, so the generated project built an extension without it and the preview stayed blank

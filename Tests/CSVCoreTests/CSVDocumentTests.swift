@@ -492,6 +492,100 @@ final class CSVDocumentTests: XCTestCase {
         XCTAssertEqual(doc.rows(1..<2), [["z", "2"]])
     }
 
+    // MARK: Das Commander review, round 6 (2026-12-07)
+
+    func testAPageOfLongRowsReadsAboutItsBudget() throws {
+        // 200 short rows, then 100 rows of 512 KiB (the review's case, scaled down).
+        let dense = String(repeating: "d", count: 512 << 10)
+        let csv = "n,text\n" + (0..<200).map { "\($0),short\n" }.joined() + (200..<300).map { "\($0),\(dense)\n" }.joined()
+        let source = CountingSource(Array(csv.utf8))
+        let doc = try CSVDocument(source: source, delimiter: 0x2C)
+        doc.buildIndex()
+        let budget = 2 << 20
+        source.bytesRead = 0
+        let page = doc.pageRows(200..<300, maxBytes: budget)
+        XCTAssertTrue(page.cut)
+        XCTAssertEqual(page.rows.count, 3) // each row is a little over 512 KiB
+        // The scan stops at the fourth row instead of reading all 100 (50 MiB).
+        XCTAssertLessThanOrEqual(source.bytesRead, 2 * budget + (1 << 20), "bytes read for one page")
+        XCTAssertEqual(page.rows.map { $0[0] }, ["200", "201", "202"])
+    }
+
+    func testContinuingFromThePreviousPageGivesTheSameRows() throws {
+        // CRLF, blank lines and quoted line breaks, with rows long enough to cut pages short.
+        var csv = "id,text\r\n"
+        for i in 0..<120 {
+            csv += i % 7 == 0 ? "\r\n" : ""
+            csv += "\(i),\"line\nbreak \(String(repeating: "z", count: 900 + i))\"\r\n"
+        }
+        let doc = try CSVDocument(source: CSVMemorySource(Array(csv.utf8)), delimiter: 0x2C, checkpointStride: 32)
+        doc.buildIndex()
+        let expected = doc.rows(0..<120)
+        XCTAssertEqual(expected.count, 120)
+        for start in [0, 5, 40, 70] {
+            var got: [[String]] = []
+            while got.count < 120 - start {
+                let page = doc.pageRows((start + got.count)..<120, maxBytes: 4_000)
+                guard !page.rows.isEmpty else { return XCTFail("no rows from \(start + got.count)") }
+                got += page.rows
+            }
+            XCTAssertEqual(got, Array(expected[start...]), "from row \(start)")
+        }
+        // A jump backwards does not use the previous end.
+        XCTAssertEqual(doc.pageRows(3..<5).rows, Array(expected[3..<5]))
+    }
+
+    /// Opens `bytes` with one read (number `k` of the opening) cut short, and with
+    /// cancellation arriving during read `k`, for every read the opening makes.
+    private func sweepOpeningReads(_ bytes: [UInt8], _ label: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        final class Faulty: CSVByteSource {
+            let bytes: [UInt8]
+            var size: Int { bytes.count }
+            var reads = 0
+            var shortAt = -1
+            var cancelAt = -1
+            var cancelled = false
+            init(_ bytes: [UInt8]) { self.bytes = bytes }
+            func read(offset: Int, count: Int) -> [UInt8] {
+                defer { reads += 1 }
+                if reads == cancelAt { cancelled = true }
+                let lo = max(0, min(offset, bytes.count))
+                var hi = max(lo, min(offset + count, bytes.count))
+                if reads == shortAt, hi > lo { hi = lo + (hi - lo) / 2 }
+                return Array(bytes[lo..<hi])
+            }
+        }
+        let clean = Faulty(bytes)
+        _ = try CSVDocument(source: clean)
+        XCTAssertGreaterThan(clean.reads, 0, file: file, line: line)
+        for k in 0..<clean.reads {
+            let short = Faulty(bytes)
+            short.shortAt = k
+            do {
+                let doc = try CSVDocument(source: short)
+                XCTAssertTrue(doc.indexStatus.sourceChanged, "\(label): short read \(k) opened cleanly", file: file, line: line)
+            } catch {
+                XCTAssertEqual(error as? CSVDocumentError, .fileChanged, "\(label): short read \(k)", file: file, line: line)
+            }
+            let cancel = Faulty(bytes)
+            cancel.cancelAt = k
+            XCTAssertThrowsError(try CSVDocument(source: cancel, isCancelled: { cancel.cancelled }),
+                                 "\(label): cancelled during read \(k)", file: file, line: line) {
+                XCTAssertEqual($0 as? CSVDocumentError, .cancelled, "\(label): read \(k)", file: file, line: line)
+            }
+        }
+    }
+
+    func testEveryReadWhileOpeningIsChecked() throws {
+        let long = (0..<40_000).map { "column\($0)" }.joined(separator: ",") // a header of several scan reads
+        try sweepOpeningReads(Array(("a,b\n" + String(repeating: "1,2\n", count: 10_000)).utf8), "plain")
+        try sweepOpeningReads(Array((long + "\n1\n").utf8), "long header")
+        try sweepOpeningReads([0xEF, 0xBB, 0xBF] + Array("a;b\n1;2\n".utf8), "UTF-8 byte-order mark")
+        let utf16 = String(repeating: "x;y\n", count: 600_000).data(using: .utf16LittleEndian)! // two chunks
+        try sweepOpeningReads([0xFF, 0xFE] + Array(utf16), "UTF-16")
+        try sweepOpeningReads(Array("\n\n".utf8), "blank")
+    }
+
     // MARK: Das Commander review, round 5 (2026-12-07)
 
     func testPagesStayWithinTheirByteBudget() throws {
@@ -684,6 +778,7 @@ final class CountingSource: CSVByteSource {
     let size: Int
     var reads = 0
     var largestRead = 0
+    var bytesRead = 0
     init(_ bytes: [UInt8]) {
         self.bytes = bytes
         size = bytes.count
@@ -701,6 +796,7 @@ final class CountingSource: CSVByteSource {
         let lo = max(0, min(offset, bytes.count))
         let hi = max(lo, min(offset + count, bytes.count))
         largestRead = max(largestRead, hi - lo)
+        bytesRead += hi - lo
         return Array(bytes[lo..<hi])
     }
 }
