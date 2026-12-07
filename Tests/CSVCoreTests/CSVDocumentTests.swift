@@ -453,6 +453,19 @@ final class CSVDocumentTests: XCTestCase {
         }
     }
 
+    // MARK: Das Commander review (2026-12-07)
+
+    func testCancelledSortStopsEarly() throws {
+        let keys = (0..<300_000).map { CSVSortKey("item \(($0 &* 7919) % 300_000)") }
+        var full = 0
+        XCTAssertNotNil(CSVDocument.sortedOrder(keys, ascending: true, isCancelled: { full += 1; return false }))
+        // Cancelled at the first check: the remaining comparisons are cheap and unchecked.
+        var cancelledChecks = 0
+        XCTAssertNil(CSVDocument.sortedOrder(keys, ascending: true, isCancelled: { cancelledChecks += 1; return true }))
+        XCTAssertEqual(cancelledChecks, 1)
+        XCTAssertGreaterThan(full, 10, "an uncancelled sort of this size checks many times")
+    }
+
     // MARK: Agreement with the original parser
 
     /// On LF-only input the new parser must agree with the original String-based one.

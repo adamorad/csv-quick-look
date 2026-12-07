@@ -463,19 +463,36 @@ final class CSVDocument {
         if cancelled || isCancelled() { return nil }
 
         if sortCol != nil {
-            var order = Array(0..<ids.count)
-            order.sort { a, b in
-                let ka = keys[a], kb = keys[b]
-                if ka.isEmpty != kb.isEmpty { return kb.isEmpty } // blanks last in both directions
-                let c = ka.compare(kb)
-                if c != 0 { return ascending ? c < 0 : c > 0 }
-                return a < b // stable
-            }
-            if isCancelled() { return nil }
+            guard let order = Self.sortedOrder(keys, ascending: ascending, isCancelled: isCancelled) else { return nil }
             ids = order.map { ids[$0] }
             ranges = order.map { ranges[$0] }
         }
         return CSVRowView(rowIDs: ids, byteRanges: ranges)
+    }
+
+    /// The order of `keys`: blanks last in both directions, ties in their original order.
+    /// - Returns: `nil` if cancelled.
+    static func sortedOrder(_ keys: [CSVSortKey], ascending: Bool, isCancelled: () -> Bool) -> [Int]? {
+        var order = Array(0..<keys.count)
+        // A sort cannot be interrupted, so once cancelled it is made to finish at once:
+        // every comparison becomes a cheap integer one. Cancellation is checked every
+        // 64k comparisons.
+        var comparisons = 0
+        var cancelled = false
+        order.sort { a, b in
+            if cancelled { return a < b }
+            comparisons &+= 1
+            if comparisons & 0xFFFF == 0, isCancelled() {
+                cancelled = true
+                return a < b
+            }
+            let ka = keys[a], kb = keys[b]
+            if ka.isEmpty != kb.isEmpty { return kb.isEmpty } // blanks last in both directions
+            let c = ka.compare(kb)
+            if c != 0 { return ascending ? c < 0 : c > 0 }
+            return a < b // stable
+        }
+        return cancelled || isCancelled() ? nil : order
     }
 
     /// Reads the file sequentially and calls `body` with each non-blank row's number
