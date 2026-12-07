@@ -60,7 +60,7 @@ final class CSVMemorySource: CSVByteSource {
 }
 
 enum CSVDocumentError: LocalizedError {
-    case unreadableFile, unsupportedEncoding, fileChanged, cancelled
+    case unreadableFile, unsupportedEncoding, fileChanged, cancelled, fileTooLarge
 
     var errorDescription: String? {
         switch self {
@@ -68,6 +68,9 @@ enum CSVDocumentError: LocalizedError {
         case .unsupportedEncoding: return "Unsupported text encoding."
         case .fileChanged: return "The file changed while it was being opened. Open it again."
         case .cancelled: return "Opening the file was cancelled."
+        case .fileTooLarge:
+            let limit = ByteCountFormatter.string(fromByteCount: Int64(CSVDocument.maxUTF16FileSize), countStyle: .file)
+            return "UTF-16 files larger than \(limit) cannot be shown as a table."
         }
     }
 }
@@ -97,6 +100,57 @@ final class CSVDocument {
 
     /// Bytes read at a time while converting a UTF-16 file, between cancellation checks.
     static let openChunkSize = 4 << 20
+
+    /// UTF-16 files are converted in memory (up to 1.5 times their size), so larger ones
+    /// are refused with `CSVDocumentError.fileTooLarge`.
+    static let maxUTF16FileSize = 256 << 20
+
+    /// Converts a UTF-16 file (after its 2-byte byte-order mark) to UTF-8, one chunk at a
+    /// time so that no copy of the whole file is held besides the result.
+    /// - Returns: the UTF-8 bytes, and whether the source returned less than its size.
+    /// - Throws: `.cancelled`; `.unsupportedEncoding` for invalid UTF-16, or `.fileChanged`
+    ///   if the text was cut by a short read.
+    private static func transcodeUTF16(
+        _ source: CSVByteSource, bigEndian: Bool, isCancelled: () -> Bool
+    ) throws -> ([UInt8], Bool) {
+        var out: [UInt8] = []
+        out.reserveCapacity(source.size / 2)
+        var pending: [UInt8] = [] // bytes of an incomplete code unit or surrogate pair
+        var offset = 2
+        var short = false
+        var invalid = false
+        while offset < source.size, !invalid {
+            if isCancelled() { throw CSVDocumentError.cancelled }
+            let wanted = min(openChunkSize, source.size - offset)
+            let chunk = source.read(offset: offset, count: wanted)
+            offset += chunk.count
+            short = chunk.count < wanted
+            let bytes = pending + chunk
+            var units: [UInt16] = []
+            units.reserveCapacity(bytes.count / 2)
+            var i = 0
+            while i + 1 < bytes.count {
+                let (hi, lo) = bigEndian ? (bytes[i], bytes[i + 1]) : (bytes[i + 1], bytes[i])
+                units.append(UInt16(hi) << 8 | UInt16(lo))
+                i += 2
+            }
+            var keep = bytes.count - i // an odd trailing byte
+            if let last = units.last, (0xD800...0xDBFF).contains(last) {
+                units.removeLast() // a high surrogate: its pair is in the next chunk
+                keep += 2
+            }
+            pending = Array(bytes.suffix(keep))
+            invalid = transcode(units.makeIterator(), from: UTF16.self, to: UTF8.self, stoppingOnError: true) {
+                out.append($0)
+            }
+            if short { break }
+        }
+        if invalid || !pending.isEmpty {
+            // A cut in the middle of a character makes valid text undecodable.
+            throw short ? CSVDocumentError.fileChanged : CSVDocumentError.unsupportedEncoding
+        }
+        return (out, short)
+    }
 
     private let source: CSVByteSource
     private let dataStart: Int
@@ -131,22 +185,12 @@ final class CSVDocument {
         var openedShort = false
         var bom = source.read(offset: 0, count: 4).withUnsafeBufferPointer { CSVFormatDetector.byteOrderMark(of: $0) }
         if bom == .utf16LE || bom == .utf16BE {
-            // Slow path: UTF-16 cannot be scanned bytewise, so convert the whole file once.
-            var raw = Data()
-            raw.reserveCapacity(source.size)
-            while raw.count < source.size {
-                if isCancelled() { throw CSVDocumentError.cancelled }
-                let wanted = min(Self.openChunkSize, source.size - raw.count)
-                let chunk = source.read(offset: raw.count, count: wanted)
-                raw.append(contentsOf: chunk)
-                if chunk.count < wanted { break } // short read: handled below
-            }
-            openedShort = raw.count < source.size // the file shrank while being opened
-            guard let text = String(data: raw, encoding: bom == .utf16LE ? .utf16LittleEndian : .utf16BigEndian) else {
-                // A cut in the middle of a character makes valid text undecodable.
-                throw openedShort ? CSVDocumentError.fileChanged : CSVDocumentError.unsupportedEncoding
-            }
-            source = CSVMemorySource(Array(text.utf8))
+            // Slow path: UTF-16 cannot be scanned bytewise, so the whole file is converted to
+            // UTF-8 in memory, a chunk at a time. Large files are refused rather than loaded.
+            guard source.size <= Self.maxUTF16FileSize else { throw CSVDocumentError.fileTooLarge }
+            let (utf8, short) = try Self.transcodeUTF16(source, bigEndian: bom == .utf16BE, isCancelled: isCancelled)
+            openedShort = short
+            source = CSVMemorySource(utf8)
             bom = .none
         }
         self.source = source

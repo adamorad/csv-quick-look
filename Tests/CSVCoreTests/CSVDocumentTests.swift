@@ -492,6 +492,54 @@ final class CSVDocumentTests: XCTestCase {
         XCTAssertEqual(doc.rows(1..<2), [["z", "2"]])
     }
 
+    // MARK: Das Commander review, round 3 (2026-12-07)
+
+    func testUTF16PairSplitAcrossChunksIsKept() throws {
+        // The emoji's high surrogate is the last code unit of the first 4 MiB chunk.
+        // Short rows (64 code units each) keep every row below the display cut.
+        let before = CSVDocument.openChunkSize / 2 - 1 - 2 // code units after "h\n"
+        let rows = before / 64
+        let row = String(repeating: "x", count: 63) + "\n"
+        let tail = String(repeating: "x", count: before % 64) + "😀"
+        let text = "h\n" + String(repeating: row, count: rows) + tail + "\nz\n"
+        for bigEndian in [false, true] {
+            let body = text.data(using: bigEndian ? .utf16BigEndian : .utf16LittleEndian)!
+            let bom: [UInt8] = bigEndian ? [0xFE, 0xFF] : [0xFF, 0xFE]
+            let doc = try CSVDocument(source: CSVMemorySource(bom + Array(body)))
+            doc.buildIndex()
+            XCTAssertEqual(doc.headers, ["h"])
+            XCTAssertEqual(doc.rows(rows..<(rows + 2)), [[tail], ["z"]])
+        }
+    }
+
+    func testLargeUTF16FileIsRefusedWithoutReadingIt() {
+        final class HugeUTF16: CSVByteSource {
+            let size = CSVDocument.maxUTF16FileSize + 2
+            var bytesRead = 0
+            func read(offset: Int, count: Int) -> [UInt8] {
+                let n = max(0, min(count, size - offset))
+                bytesRead += n
+                return (0..<n).map { i in offset + i == 0 ? 0xFF : (offset + i == 1 ? 0xFE : (offset + i) % 2 == 0 ? 0x61 : 0) }
+            }
+        }
+        let source = HugeUTF16()
+        XCTAssertThrowsError(try CSVDocument(source: source)) {
+            XCTAssertEqual($0 as? CSVDocumentError, .fileTooLarge)
+        }
+        XCTAssertLessThanOrEqual(source.bytesRead, 4)
+    }
+
+    func testInvalidUTF16IsReported() {
+        // A lone low surrogate.
+        XCTAssertThrowsError(try CSVDocument(source: CSVMemorySource([0xFF, 0xFE, 0x61, 0, 0x0A, 0, 0x00, 0xDC, 0x0A, 0]))) {
+            XCTAssertEqual($0 as? CSVDocumentError, .unsupportedEncoding)
+        }
+        // An odd number of bytes.
+        XCTAssertThrowsError(try CSVDocument(source: CSVMemorySource([0xFF, 0xFE, 0x61, 0, 0x0A, 0, 0x62]))) {
+            XCTAssertEqual($0 as? CSVDocumentError, .unsupportedEncoding)
+        }
+    }
+
     // MARK: Das Commander review (2026-12-07)
 
     func testCancelledSortStopsEarly() throws {
