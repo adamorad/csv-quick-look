@@ -15,6 +15,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - UTF-16 files are converted a piece at a time, using about half the memory they did before; UTF-16 files larger than 256 MB are not previewed, since they have to be converted whole before any rows can be shown
 - Only the first 1,000 columns of a very wide file are shown, filtered and sorted, and the preview says how many columns the file has; each page of rows stays small however wide the header is
 - Rows are fetched in ranges limited to about 4 MB of the file, and the page keeps at most about 64 MB of rows besides those on screen, so files with very long rows no longer make the preview use hundreds of megabytes or read the same rows again and again; long rows are fetched a few at a time as they scroll into sight
+- Pages carry the first 200 characters of each cell; hovering a longer cell fetches its full text (up to 2,000 characters) for the tooltip
+- A very long header row is read a piece at a time instead of all at once
 - A file that cannot be read in full while it is being opened (because it changed) is reported as changed, rather than shown with columns missing
 
 ### Fixed

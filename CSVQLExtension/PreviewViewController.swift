@@ -14,6 +14,9 @@ private let log = Logger(subsystem: "com.adammorad.csvquicklook.extension", cate
 class PreviewViewController: NSViewController, QLPreviewingController {
 
     private static let pageSize = 200
+    /// Characters of each cell sent with a page of rows (more than a cell shows); the
+    /// tooltip asks for the whole cell (`op: "cell"`).
+    private static let pageCellLength = 200
 
     private var webView: WKWebView!
     private var document: CSVDocument?
@@ -71,7 +74,7 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                 return
             }
             document.indexNextChunk()
-            let firstPage = document.pageRows(0..<min(Self.pageSize, maxRows))
+            let firstPage = document.pageRows(0..<min(Self.pageSize, maxRows), maxCellLength: Self.pageCellLength)
             // Long rows make smaller pages, so that each page stays about the same size.
             let pageSize = Self.rowsPerPage(firstPage)
             let status = document.indexStatus
@@ -210,15 +213,42 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                 // Long rows can make fewer rows come back; the page asks for the rest.
                 if let view {
                     let range = max(0, min(start, view.count))..<max(0, min(start + count, view.count))
-                    let page = document.pageRows(in: view, range)
+                    let page = document.pageRows(in: view, range, maxCellLength: Self.pageCellLength)
                     result["rows"] = page.rows
                     result["ids"] = view.rowIDs[range.prefix(page.rows.count)].map { Int($0) }
                 } else {
-                    let page = document.pageRows(start..<max(start, min(start + count, maxRows)))
+                    let page = document.pageRows(start..<max(start, min(start + count, maxRows)), maxCellLength: Self.pageCellLength)
                     result["rows"] = page.rows
                 }
                 DispatchQueue.main.async { [weak self] in
                     reply(result, nil)
+                    self?.reportSourceChangeIfNeeded(document)
+                }
+            }
+
+        case "cell":
+            // The whole text of one cell (up to the document's cell length), for a tooltip.
+            guard let document, let row = int("row"), let column = int("column"), row >= 0 else {
+                reply(nil, "bad cell request")
+                return
+            }
+            let viewID = int("view") ?? 0
+            let view = viewID == 0 ? nil : views[viewID]
+            if viewID != 0 && view == nil {
+                reply(["stale": true], nil)
+                return
+            }
+            let maxRows = self.maxRows
+            readQueue.async { [weak self] in
+                let rows: [[String]]
+                if let view {
+                    rows = row < view.count ? document.rows(in: view, row..<(row + 1)) : []
+                } else {
+                    rows = row < maxRows ? document.rows(row..<(row + 1)) : []
+                }
+                let text = rows.first.flatMap { column >= 0 && column < $0.count ? $0[column] : nil }
+                DispatchQueue.main.async { [weak self] in
+                    reply(["view": viewID, "row": row, "column": column, "text": text ?? NSNull()], nil)
                     self?.reportSourceChangeIfNeeded(document)
                 }
             }

@@ -35,6 +35,8 @@ var chunks = [];             // cached row ranges: { view, start, rows, ids, cha
 var pending = [];            // requested row ranges: { view, start, end }
 var emptyReplies = [];       // ranges Swift returned no rows for: { view, start, end, fileRows }
 var useClock = 0;
+var shownRows = { lo: 0, hi: 0 }; // rows of the current view last rendered; never evicted
+var CELL_COST = 16;          // characters charged per stored cell, for the array slot it takes
 var renderKey = '';
 var rafPending = false;
 var searchTimer = null;
@@ -142,13 +144,19 @@ function emptyAt(view, i) {
 
 function storeChunk(view, start, rows, ids) {
   if (!rows.length) return;
-  chunks.push({ view: view, start: start, rows: rows, ids: ids, chars: rowChars(rows), used: ++useClock });
+  chunks.push({ view: view, start: start, rows: rows, ids: ids, chars: rowCost(rows), used: ++useClock });
+  evictChunks(shownRows.lo, shownRows.hi);
 }
 
-function rowChars(rows) {
+// What rows cost in the cache, in characters: their text, plus a charge for each cell
+// kept. Empty cells padding a row to the column count are dropped first (they are drawn
+// as empty anyway).
+function rowCost(rows) {
   var n = 0;
   for (var i = 0; i < rows.length; i++) {
     var r = rows[i];
+    while (r.length && r[r.length - 1] === '') r.pop();
+    n += r.length * CELL_COST;
     for (var j = 0; j < r.length; j++) n += r[j].length;
   }
   return n;
@@ -193,6 +201,8 @@ function requestRows(start, end) {
   }).then(function(reply) {
     pending = pending.filter(function(p) { return p !== req; });
     if (!reply || reply.stale) return;
+    // Rows of a filtered or sorted view that is no longer shown are not kept.
+    if (req.view !== viewId && req.view !== 0) return;
     var rows = reply.rows || [];
     if (rows.length) storeChunk(req.view, start, rows, reply.ids || null);
     else emptyReplies.push({ view: req.view, start: start, end: end, fileRows: knownRows }); // ask again once more rows are known
@@ -218,12 +228,17 @@ function fetchMissing(lo, hi, n) {
     if (e) { i = e.end; continue; }
     var end = i;
     while (end < n && end - i < pageSize && !chunkAt(viewId, end) && !pendingAt(viewId, end) && !emptyAt(viewId, end)) end++;
-    var start = i;
-    if (end < n && end - start < pageSize) {
-      while (start > 0 && end - start < pageSize && !chunkAt(viewId, start - 1) && !pendingAt(viewId, start - 1) &&
-             !emptyAt(viewId, start - 1)) start--;
+    // The rows needed now first: Swift returns rows from the start of a range, and long
+    // rows can make it return only a few.
+    requestRows(i, end);
+    if (end < n && end - i < pageSize) {
+      // A short gap above cached rows (as when scrolling up): fetch the rows above it too,
+      // so that scrolling on up does not ask for a row or two at a time.
+      var above = i;
+      while (above > 0 && end - above < pageSize && !chunkAt(viewId, above - 1) && !pendingAt(viewId, above - 1) &&
+             !emptyAt(viewId, above - 1)) above--;
+      if (above < i) requestRows(above, i);
     }
-    requestRows(start, end);
     i = end;
   }
   return missing;
@@ -297,6 +312,7 @@ function render() {
   document.getElementById('bottom-spacer').style.height = bottom + 'px';
 
   // Fetch any rows this window needs, and keep the cache within its limits.
+  shownRows = { lo: start, hi: end };
   var missing = fetchMissing(start, end, n);
   evictChunks(start, end);
 
@@ -339,9 +355,18 @@ function onCellHover(e) {
   if (!td || td.title || td.classList.contains('row-num-col')) return;
   var tr = td.parentElement;
   if (!tr.dataset.row) return;
-  var row = getRow(Number(tr.dataset.row));
+  var i = Number(tr.dataset.row);
+  var row = getRow(i);
   var col = td.cellIndex - 1;
-  if (row && col >= 0 && row.cells[col]) td.title = row.cells[col];
+  if (!row || col < 0 || !row.cells[col]) return;
+  var text = row.cells[col];
+  td.title = text;
+  // Pages carry only the start of long cells; ask for the whole text.
+  if (text.charAt(text.length - 1) !== '…') return;
+  var view = viewId;
+  window.webkit.messageHandlers.csv.postMessage({ op: 'cell', view: view, row: i, column: col }).then(function(reply) {
+    if (reply && typeof reply.text === 'string' && view === viewId && tr.dataset.row === String(i)) td.title = reply.text;
+  }, function() {});
 }
 
 function showEmptyMessage(show) {

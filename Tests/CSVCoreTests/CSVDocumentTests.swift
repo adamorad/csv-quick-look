@@ -492,6 +492,57 @@ final class CSVDocumentTests: XCTestCase {
         XCTAssertEqual(doc.rows(1..<2), [["z", "2"]])
     }
 
+    // MARK: Das Commander review, round 7 (2026-12-07)
+
+    func testStreamingFieldReaderMatchesTheRowParser() {
+        let rows = [
+            "a,b,c\n", "a,,c,\r\n", "\"q\",\"x\"\"y\",z\n", "\"open,quote\",b\n", "\"x\"junk,b\n",
+            "mid\"quote,b\n", "\"\",\"\"\"\"\n", ",\n", "only\n", "\"line\nbreak\",2\r\n", "é,ü€\n",
+        ]
+        var rng = SplitMix64(seed: 7)
+        for row in rows {
+            for delimiter: UInt8 in [0x2C, 0x3B] {
+                let text = delimiter == 0x2C ? row : row.replacingOccurrences(of: ",", with: ";")
+                let bytes = Array(text.utf8)
+                let expected = bytes.withUnsafeBufferPointer { CSVDocument.fields(of: $0, delimiter: delimiter, maxLength: .max) }
+                var reader = CSVStreamingFieldReader(delimiter: delimiter, maxFields: .max, maxFieldBytes: .max)
+                var i = 0
+                while i < bytes.count {
+                    let n = min(bytes.count - i, 1 + Int(rng.next() % 4))
+                    bytes[i..<(i + n)].withUnsafeBufferPointer { reader.feed($0) }
+                    i += n
+                }
+                XCTAssertEqual(reader.count, expected.count, text)
+                XCTAssertEqual(reader.fields.map { String(decoding: $0.bytes, as: UTF8.self) }, expected, text)
+            }
+        }
+    }
+
+    func testVeryLongHeaderIsReadInPieces() throws {
+        let names = (0..<200_000).map { "column\($0)" } // about 2.2 MB
+        let source = CountingSource(Array((names.joined(separator: ",") + "\n1,2\n").utf8))
+        let doc = try CSVDocument(source: source, delimiter: 0x2C)
+        XCTAssertEqual(doc.totalColumnCount, 200_000)
+        XCTAssertEqual(doc.headers, Array(names.prefix(CSVDocument.maxColumns)))
+        XCTAssertLessThanOrEqual(source.largestRead, 256 << 10)
+    }
+
+    func testScanStopsBeforeAnOversizedRow() throws {
+        // Four rows of 256 KiB, then one of 16 MiB.
+        let csv = "n,t\n" + (0..<4).map { "\($0),\(String(repeating: "a", count: 256 << 10))\n" }.joined()
+            + "4,\(String(repeating: "b", count: 16 << 20))\n5,c\n"
+        let source = CountingSource(Array(csv.utf8))
+        let doc = try CSVDocument(source: source, delimiter: 0x2C)
+        doc.buildIndex()
+        source.bytesRead = 0
+        let page = doc.pageRows(0..<10, maxBytes: 1_100_000)
+        XCTAssertEqual(page.rows.count, 4)
+        XCTAssertTrue(page.cut)
+        XCTAssertLessThan(source.bytesRead, 4 << 20, "the 16 MiB row is not read to its end")
+        let next = doc.pageRows(4..<10, maxBytes: 1_100_000)
+        XCTAssertEqual(next.rows.first?.first, "4")
+    }
+
     // MARK: Das Commander review, round 6 (2026-12-07)
 
     func testAPageOfLongRowsReadsAboutItsBudget() throws {

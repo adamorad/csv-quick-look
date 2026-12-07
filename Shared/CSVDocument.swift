@@ -75,6 +75,76 @@ enum CSVDocumentError: LocalizedError {
     }
 }
 
+/// Reads the fields of one row fed in pieces, following `CSVRowParser`'s rules (a quote is
+/// special only at the start of a field; text after a closing quote is dropped up to the
+/// next delimiter; line breaks outside quotes, the row's end, are ignored). It counts all
+/// fields but keeps only the first bytes of the first `maxFields` of them, so a row of any
+/// length is read in bounded memory.
+struct CSVStreamingFieldReader {
+    private enum State { case fieldStart, unquoted, quoted, quoteInQuoted, afterQuoted }
+    private let delimiter: UInt8
+    private let maxFields: Int
+    private let maxFieldBytes: Int
+    private var state = State.fieldStart
+    private var delimiters = 0
+    /// The kept start of each of the first `maxFields` fields, and whether it was cut.
+    private(set) var fields: [(bytes: [UInt8], cut: Bool)] = [([], false)]
+
+    init(delimiter: UInt8, maxFields: Int, maxFieldBytes: Int) {
+        self.delimiter = delimiter
+        self.maxFields = max(1, maxFields)
+        self.maxFieldBytes = maxFieldBytes
+    }
+
+    var count: Int { delimiters + 1 }
+
+    private mutating func keep(_ b: UInt8) {
+        guard delimiters < maxFields else { return }
+        if fields[delimiters].bytes.count < maxFieldBytes {
+            fields[delimiters].bytes.append(b)
+        } else {
+            fields[delimiters].cut = true
+        }
+    }
+
+    private mutating func nextField() {
+        delimiters += 1
+        if delimiters < maxFields { fields.append(([], false)) }
+        state = .fieldStart
+    }
+
+    mutating func feed(_ bytes: UnsafeBufferPointer<UInt8>) {
+        for b in bytes {
+            switch state {
+            case .fieldStart:
+                if b == CSVByte.quote {
+                    state = .quoted
+                } else if b == delimiter {
+                    nextField()
+                } else if b != CSVByte.cr, b != CSVByte.lf {
+                    keep(b)
+                    state = .unquoted
+                }
+            case .unquoted:
+                if b == delimiter { nextField() } else if b != CSVByte.cr, b != CSVByte.lf { keep(b) }
+            case .afterQuoted:
+                if b == delimiter { nextField() }
+            case .quoted:
+                if b == CSVByte.quote { state = .quoteInQuoted } else { keep(b) }
+            case .quoteInQuoted:
+                if b == CSVByte.quote {
+                    keep(b) // an escaped quote
+                    state = .quoted
+                } else if b == delimiter {
+                    nextField()
+                } else {
+                    state = .afterQuoted
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Document
 
 /// A CSV/TSV file that is read lazily.
@@ -245,11 +315,34 @@ final class CSVDocument {
         // A short read would hide columns, or the whole header.
         if headerScanShort { throw CSVDocumentError.fileChanged }
         if let headerRange = headerRanges.first {
-            // Read the whole header so that every column is counted, however long; only a
-            // bounded part of each name is decoded.
-            let bytes = try Self.openRead(source, offset: headerRange.lowerBound, count: headerRange.count, isCancelled)
-            (headers, totalColumnCount) = bytes.withUnsafeBufferPointer {
-                Self.fields(of: $0, delimiter: delim, maxLength: maxCellLength, maxFields: Self.maxColumns)
+            if headerRange.count <= Self.maxDisplayRowBytes {
+                let bytes = try Self.openRead(source, offset: headerRange.lowerBound, count: headerRange.count, isCancelled)
+                (headers, totalColumnCount) = bytes.withUnsafeBufferPointer {
+                    Self.fields(of: $0, delimiter: delim, maxLength: maxCellLength, maxFields: Self.maxColumns)
+                }
+            } else {
+                // A very long header is read a chunk at a time, keeping the start of each
+                // name shown, so that it is never held in memory whole.
+                var reader = CSVStreamingFieldReader(
+                    delimiter: delim, maxFields: Self.maxColumns,
+                    maxFieldBytes: maxCellLength > Int.max / 4 ? Int.max : maxCellLength * 4 + 4)
+                var offset = headerRange.lowerBound
+                while offset < headerRange.upperBound {
+                    let chunk = try Self.openRead(
+                        source, offset: offset, count: min(256 << 10, headerRange.upperBound - offset), isCancelled)
+                    chunk.withUnsafeBufferPointer { reader.feed($0) }
+                    offset += chunk.count
+                }
+                totalColumnCount = reader.count
+                headers = reader.fields.map { field in
+                    field.bytes.withUnsafeBufferPointer { buffer in
+                        guard field.cut else { return Self.displayText(buffer, maxLength: maxCellLength) }
+                        // Do not decode a character cut in two.
+                        let head = UnsafeBufferPointer(rebasing: buffer[0..<CSVTextDecoder.cutPoint(buffer, at: buffer.count)])
+                        let text = Self.displayText(head, maxLength: maxCellLength)
+                        return text.hasSuffix("…") ? text : text + "…"
+                    }
+                }
             }
         } else {
             headers = []
@@ -357,9 +450,14 @@ final class CSVDocument {
     /// file (at least one row is returned), so that a page of rows stays small however
     /// long its rows are. `cut` is true if rows were left out for that reason; ask for
     /// the rest in another call.
+    ///
+    /// `maxCellLength` overrides the document's for these rows (pages can carry less text
+    /// than a single cell shown in full).
     func pageRows(
-        _ range: Range<Int>, maxBytes: Int = CSVDocument.maxPageBytes, isCancelled: () -> Bool = { false }
+        _ range: Range<Int>, maxBytes: Int = CSVDocument.maxPageBytes, maxCellLength: Int? = nil,
+        isCancelled: () -> Bool = { false }
     ) -> (rows: [[String]], cut: Bool) {
+        let cellLength = maxCellLength ?? self.maxCellLength
         lock.lock()
         let available = max(0, fileRowCount - 1)
         let lo = max(0, min(range.lowerBound, available))
@@ -393,7 +491,7 @@ final class CSVDocument {
             var out: [[String]] = []
             for r in ranges {
                 if isCancelled() { return ([], false) }
-                out.append(displayRow(at: r))
+                out.append(displayRow(at: r, maxLength: cellLength))
             }
             return (out, cut)
         }
@@ -404,7 +502,7 @@ final class CSVDocument {
             ranges.prefix { $0.upperBound - first.lowerBound <= buffer.count }.map { r in
                 let lo = r.lowerBound - first.lowerBound
                 let hi = r.upperBound - first.lowerBound
-                return displayRow(UnsafeBufferPointer(rebasing: buffer[lo..<hi]), cut: false)
+                return displayRow(UnsafeBufferPointer(rebasing: buffer[lo..<hi]), cut: false, maxLength: cellLength)
             }
         }
         return (rows, cut)
@@ -412,13 +510,14 @@ final class CSVDocument {
 
     /// Like `rows(in:_:)`, limited to about `maxBytes` of the file as `pageRows(_:)` is.
     func pageRows(
-        in view: CSVRowView, _ range: Range<Int>, maxBytes: Int = CSVDocument.maxPageBytes
+        in view: CSVRowView, _ range: Range<Int>, maxBytes: Int = CSVDocument.maxPageBytes, maxCellLength: Int? = nil
     ) -> (rows: [[String]], cut: Bool) {
         let lo = max(0, min(range.lowerBound, view.count))
         let hi = max(lo, min(range.upperBound, view.count))
         let all = Array(view.byteRanges[lo..<hi])
         let ranges = Self.budgetPrefix(all, maxBytes: maxBytes)
-        return (ranges.map { displayRow(at: $0) }, ranges.count < all.count)
+        let cellLength = maxCellLength ?? self.maxCellLength
+        return (ranges.map { displayRow(at: $0, maxLength: cellLength) }, ranges.count < all.count)
     }
 
     /// The leading rows whose displayed bytes add up to at most `maxBytes`; at least one.
@@ -433,7 +532,7 @@ final class CSVDocument {
         return ranges.prefix(n)
     }
 
-    private func displayRow(at range: Range<Int>) -> [String] {
+    private func displayRow(at range: Range<Int>, maxLength: Int) -> [String] {
         let cap = Self.maxDisplayRowBytes
         // Three extra bytes show whether only the line break lies beyond the cap, and
         // whether a character at the cap continues past it.
@@ -447,11 +546,11 @@ final class CSVDocument {
                 let onlyLineBreakBeyond = buffer.dropFirst(min(cap, buffer.count))
                     .allSatisfy { $0 == CSVByte.cr || $0 == CSVByte.lf }
                 if buffer.count <= cap || (onlyLineBreakBeyond && endsWithRowTerminator(buffer)) {
-                    return displayRow(buffer, cut: false)
+                    return displayRow(buffer, cut: false, maxLength: maxLength)
                 }
             }
             let end = CSVTextDecoder.cutPoint(buffer, at: min(cap, buffer.count))
-            return displayRow(UnsafeBufferPointer(rebasing: buffer[0..<end]), cut: true)
+            return displayRow(UnsafeBufferPointer(rebasing: buffer[0..<end]), cut: true, maxLength: maxLength)
         }
     }
 
@@ -472,9 +571,9 @@ final class CSVDocument {
 
     /// - Parameter cut: `bytes` is only the start of the row; its last field is marked as
     ///   cut and the fields after it are shown as "…".
-    private func displayRow(_ bytes: UnsafeBufferPointer<UInt8>, cut: Bool) -> [String] {
+    private func displayRow(_ bytes: UnsafeBufferPointer<UInt8>, cut: Bool, maxLength: Int) -> [String] {
         let n = columnCount
-        var (row, total) = Self.fields(of: bytes, delimiter: delimiter, maxLength: maxCellLength, maxFields: n)
+        var (row, total) = Self.fields(of: bytes, delimiter: delimiter, maxLength: maxLength, maxFields: n)
         // Mark the cut unless it lies in a column that is not shown.
         if cut, total <= n, let last = row.last, !last.hasSuffix("…") { row[row.count - 1] = last + "…" }
         if row.count < n {
@@ -531,7 +630,9 @@ final class CSVDocument {
         var position = offset
         var budget = 0
         var budgetReached = false
+        var rowStart = offset // where the row being scanned starts (or blank lines before it)
         let onRow: (Range<Int>) -> Bool = { range in
+            rowStart = range.upperBound
             if toSkip > 0 {
                 toSkip -= 1
                 return true
@@ -562,6 +663,12 @@ final class CSVDocument {
                 return ranges
             }
             position += chunk.count
+            // A row that is already longer than what is left of the budget is not read to
+            // its end (it would be left out anyway).
+            if !ranges.isEmpty, min(position - rowStart, maxDisplayRowBytes) > maxBytes - budget {
+                onBudgetReached()
+                return ranges
+            }
             if chunk.count < chunkSize {
                 // At the real end of the file the last row counts even without a line
                 // break; after a short read (the file shrank) it may be incomplete.
