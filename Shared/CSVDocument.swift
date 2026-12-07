@@ -60,12 +60,13 @@ final class CSVMemorySource: CSVByteSource {
 }
 
 enum CSVDocumentError: LocalizedError {
-    case unreadableFile, unsupportedEncoding
+    case unreadableFile, unsupportedEncoding, fileChanged
 
     var errorDescription: String? {
         switch self {
         case .unreadableFile: return "Could not read the file."
         case .unsupportedEncoding: return "Unsupported text encoding."
+        case .fileChanged: return "The file changed while it was being opened. Open it again."
         }
     }
 }
@@ -126,7 +127,8 @@ final class CSVDocument {
             let raw = Data(source.read(offset: 0, count: source.size))
             openedShort = raw.count < source.size // the file shrank while being opened
             guard let text = String(data: raw, encoding: bom == .utf16LE ? .utf16LittleEndian : .utf16BigEndian) else {
-                throw CSVDocumentError.unsupportedEncoding
+                // A cut in the middle of a character makes valid text undecodable.
+                throw openedShort ? CSVDocumentError.fileChanged : CSVDocumentError.unsupportedEncoding
             }
             source = CSVMemorySource(Array(text.utf8))
             bom = .none

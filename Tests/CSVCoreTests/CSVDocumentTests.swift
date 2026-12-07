@@ -444,6 +444,13 @@ final class CSVDocumentTests: XCTestCase {
         source.truncate(to: 18, afterReads: 1) // after the byte-order mark is read
         let doc = try CSVDocument(source: source)
         XCTAssertTrue(doc.indexStatus.sourceChanged)
+
+        // Cut inside a surrogate pair: the text cannot be decoded, and the error says why.
+        let emoji = CountingSource([0xFF, 0xFE] + Array("h\n😀\nz\n".data(using: .utf16LittleEndian)!))
+        emoji.truncate(to: 8, afterReads: 1)
+        XCTAssertThrowsError(try CSVDocument(source: emoji)) { error in
+            XCTAssertEqual(error as? CSVDocumentError, .fileChanged)
+        }
     }
 
     // MARK: Agreement with the original parser
