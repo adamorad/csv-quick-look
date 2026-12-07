@@ -453,6 +453,45 @@ final class CSVDocumentTests: XCTestCase {
         }
     }
 
+    // MARK: Das Commander review, round 2 (2026-12-07)
+
+    func testCancelledUTF16OpenStopsReading() throws {
+        // 20 MiB of UTF-16 needs five 4 MiB reads to convert.
+        let line = String(repeating: "x", count: 1_023) + "\n"
+        let text = "name\n" + String(repeating: line, count: 10 * 1_024)
+        let source = CountingSource([0xFF, 0xFE] + Array(text.data(using: .utf16LittleEndian)!))
+        var checks = 0
+        XCTAssertThrowsError(try CSVDocument(source: source, isCancelled: { checks += 1; return checks > 2 })) {
+            XCTAssertEqual($0 as? CSVDocumentError, .cancelled)
+        }
+        XCTAssertLessThanOrEqual(source.reads, 3) // the byte-order mark and two chunks
+        XCTAssertNoThrow(try CSVDocument(source: CountingSource([0xFF, 0xFE] + Array(text.data(using: .utf16LittleEndian)!))))
+    }
+
+    func testCancelledHeaderScanStopsOpening() throws {
+        // A 4 MiB header takes 16 reads of 256 KiB to find its end.
+        let header = Array(repeating: "c", count: 2 << 20).joined(separator: ",")
+        let source = CountingSource(Array((header + "\n1\n").utf8))
+        var checks = 0
+        XCTAssertThrowsError(try CSVDocument(source: source, delimiter: 0x2C, isCancelled: { checks += 1; return checks > 3 })) {
+            XCTAssertEqual($0 as? CSVDocumentError, .cancelled)
+        }
+        XCTAssertLessThanOrEqual(source.reads, 5) // byte-order mark, sample, three chunks (16 uncancelled)
+    }
+
+    func testCancelledRowFetchStopsReading() throws {
+        // One 8 MiB row: finding its end takes 32 reads of 256 KiB.
+        let csv = "a,b\n" + String(repeating: "y", count: 8 << 20) + ",1\nz,2\n"
+        let source = CountingSource(Array(csv.utf8))
+        let doc = try CSVDocument(source: source, delimiter: 0x2C)
+        doc.buildIndex()
+        let before = source.reads
+        var checks = 0
+        XCTAssertEqual(doc.rows(0..<2, isCancelled: { checks += 1; return checks > 2 }), [])
+        XCTAssertLessThanOrEqual(source.reads - before, 2)
+        XCTAssertEqual(doc.rows(1..<2), [["z", "2"]])
+    }
+
     // MARK: Das Commander review (2026-12-07)
 
     func testCancelledSortStopsEarly() throws {

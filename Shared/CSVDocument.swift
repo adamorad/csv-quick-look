@@ -60,13 +60,14 @@ final class CSVMemorySource: CSVByteSource {
 }
 
 enum CSVDocumentError: LocalizedError {
-    case unreadableFile, unsupportedEncoding, fileChanged
+    case unreadableFile, unsupportedEncoding, fileChanged, cancelled
 
     var errorDescription: String? {
         switch self {
         case .unreadableFile: return "Could not read the file."
         case .unsupportedEncoding: return "Unsupported text encoding."
         case .fileChanged: return "The file changed while it was being opened. Open it again."
+        case .cancelled: return "Opening the file was cancelled."
         }
     }
 }
@@ -94,6 +95,9 @@ final class CSVDocument {
     /// At most this many bytes of a row are read to display it; longer rows are cut.
     static let maxDisplayRowBytes = 1 << 20
 
+    /// Bytes read at a time while converting a UTF-16 file, between cancellation checks.
+    static let openChunkSize = 4 << 20
+
     private let source: CSVByteSource
     private let dataStart: Int
     private let checkpointStride: Int
@@ -115,16 +119,28 @@ final class CSVDocument {
     /// - Parameters:
     ///   - delimiter: the field separator, or `nil` to detect it from the start of the file.
     ///   - preferredDelimiter: used to break ties when detecting, e.g. tab for a `.tsv` file.
+    ///   - isCancelled: checked between reads while opening; opening then throws
+    ///     `CSVDocumentError.cancelled`. Converting a UTF-16 file reads it whole, and a
+    ///     header can be long, so opening is not always quick.
     init(
         source: CSVByteSource, delimiter: UInt8? = nil, preferredDelimiter: UInt8? = nil,
-        maxCellLength: Int = 2_000, checkpointStride: Int = 32, indexChunkSize: Int = 4 << 20
+        maxCellLength: Int = 2_000, checkpointStride: Int = 32, indexChunkSize: Int = 4 << 20,
+        isCancelled: () -> Bool = { false }
     ) throws {
         var source = source
         var openedShort = false
         var bom = source.read(offset: 0, count: 4).withUnsafeBufferPointer { CSVFormatDetector.byteOrderMark(of: $0) }
         if bom == .utf16LE || bom == .utf16BE {
             // Slow path: UTF-16 cannot be scanned bytewise, so convert the whole file once.
-            let raw = Data(source.read(offset: 0, count: source.size))
+            var raw = Data()
+            raw.reserveCapacity(source.size)
+            while raw.count < source.size {
+                if isCancelled() { throw CSVDocumentError.cancelled }
+                let wanted = min(Self.openChunkSize, source.size - raw.count)
+                let chunk = source.read(offset: raw.count, count: wanted)
+                raw.append(contentsOf: chunk)
+                if chunk.count < wanted { break } // short read: handled below
+            }
             openedShort = raw.count < source.size // the file shrank while being opened
             guard let text = String(data: raw, encoding: bom == .utf16LE ? .utf16LittleEndian : .utf16BigEndian) else {
                 // A cut in the middle of a character makes valid text undecodable.
@@ -149,7 +165,12 @@ final class CSVDocument {
         self.indexScanner = CSVRowBoundaryScanner(delimiter: delim, startOffset: dataStart)
         self.indexOffset = dataStart
 
-        if let headerRange = Self.rowRanges(in: source, delimiter: delim, from: dataStart, skip: 0, count: 1).first {
+        var headerCancelled = false
+        let headerRanges = Self.rowRanges(
+            in: source, delimiter: delim, from: dataStart, skip: 0, count: 1,
+            isCancelled: isCancelled, onCancel: { headerCancelled = true })
+        if headerCancelled { throw CSVDocumentError.cancelled }
+        if let headerRange = headerRanges.first {
             // Read the whole header so that every column is counted, however long; only a
             // bounded part of each name is decoded.
             let bytes = source.read(offset: headerRange.lowerBound, count: headerRange.count)
@@ -244,7 +265,9 @@ final class CSVDocument {
     /// Data rows (0 = first row after the header) in `range`, limited to the rows indexed
     /// so far. Rows are padded or cut to the header's column count; long cells are cut to
     /// `maxCellLength` characters plus "…".
-    func rows(_ range: Range<Int>) -> [[String]] {
+    ///
+    /// `isCancelled` is checked between reads; a cancelled call returns `[]`.
+    func rows(_ range: Range<Int>, isCancelled: () -> Bool = { false }) -> [[String]] {
         lock.lock()
         let available = max(0, fileRowCount - 1)
         let lo = max(0, min(range.lowerBound, available))
@@ -258,12 +281,17 @@ final class CSVDocument {
         let ranges = Self.rowRanges(
             in: source, delimiter: delimiter, from: start,
             skip: firstFileRow - checkpointIndex * checkpointStride, count: hi - lo,
-            onShortRead: { noteSourceChanged() })
-        guard let first = ranges.first, let last = ranges.last else { return [] }
+            isCancelled: isCancelled, onShortRead: { noteSourceChanged() })
+        guard let first = ranges.first, let last = ranges.last, !isCancelled() else { return [] }
         let spanLength = last.upperBound - first.lowerBound
         guard spanLength <= Self.maxDisplayRowBytes else {
             // Some rows are very long: read each one separately, cut to a bounded size.
-            return ranges.map { displayRow(at: $0) }
+            var out: [[String]] = []
+            for r in ranges {
+                if isCancelled() { return [] }
+                out.append(displayRow(at: r))
+            }
+            return out
         }
         let span = source.read(offset: first.lowerBound, count: spanLength)
         if span.count < spanLength { noteSourceChanged() }
@@ -358,9 +386,12 @@ final class CSVDocument {
     /// Scans from `offset` (which must be a row start), skips `skip` rows and returns the
     /// byte ranges of the next `count` rows (fewer at the end of the file).
     /// `onShortRead` is called if the source returns less than it should (the file shrank).
+    /// `isCancelled` is checked before each read; if it returns true the scan stops, calls
+    /// `onCancel` and returns the ranges found so far.
     static func rowRanges(
         in source: CSVByteSource, delimiter: UInt8, from offset: Int, skip: Int, count: Int,
-        chunkSize: Int = 256 << 10, onShortRead: () -> Void = {}
+        chunkSize: Int = 256 << 10, isCancelled: () -> Bool = { false }, onCancel: () -> Void = {},
+        onShortRead: () -> Void = {}
     ) -> [Range<Int>] {
         var scanner = CSVRowBoundaryScanner(delimiter: delimiter, startOffset: offset)
         var ranges: [Range<Int>] = []
@@ -377,6 +408,10 @@ final class CSVDocument {
         }
         guard count > 0 else { return [] }
         while true {
+            if isCancelled() {
+                onCancel()
+                return ranges
+            }
             let expected = min(chunkSize, max(0, source.size - position))
             let chunk = source.read(offset: position, count: chunkSize)
             let shortRead = chunk.count < expected
