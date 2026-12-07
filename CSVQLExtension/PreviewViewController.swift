@@ -73,7 +73,8 @@ class PreviewViewController: NSViewController, QLPreviewingController {
             let status = document.indexStatus
 
             DispatchQueue.main.async {
-                guard let self else { handler(nil); return }
+                // A newer request on this controller supersedes this one.
+                guard let self, !indexCancellation.isCancelled else { handler(nil); return }
                 log.notice("first rows ready after \(self.elapsedMS(), privacy: .public) ms")
                 self.document = document
                 self.maxRows = maxRows
@@ -124,7 +125,10 @@ class PreviewViewController: NSViewController, QLPreviewingController {
     }
 
     private static func statusObject(_ status: CSVDocument.IndexStatus) -> [String: Any] {
-        ["rowCount": status.rowCount, "fraction": status.fraction, "complete": status.isComplete]
+        [
+            "rowCount": status.rowCount, "fraction": status.fraction, "complete": status.isComplete,
+            "changed": status.sourceChanged,
+        ]
     }
 
     private func indexDidProgress(_ status: CSVDocument.IndexStatus) {

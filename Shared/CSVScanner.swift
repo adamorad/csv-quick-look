@@ -235,34 +235,69 @@ enum CSVTextDecoder {
         if let s = String(bytes: bytes, encoding: .windowsCP1252) { return s }
         return String(bytes: bytes, encoding: .isoLatin1) ?? String(decoding: bytes, as: UTF8.self)
     }
+
+    /// Whether `string(_:)` decodes these bytes as UTF-8 (ASCII included).
+    static func isUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        var ascii = true
+        for b in bytes where b >= 0x80 {
+            ascii = false
+            break
+        }
+        return ascii || String(bytes: bytes, encoding: .utf8) != nil
+    }
+
+    /// The first `maxBytes` bytes of `bytes`, shortened so that a UTF-8 character is not cut.
+    static func prefix(_ bytes: UnsafeBufferPointer<UInt8>, maxBytes: Int) -> UnsafeBufferPointer<UInt8> {
+        guard bytes.count > maxBytes else { return bytes }
+        var end = maxBytes
+        // Back up over continuation bytes to the start of the last character, and drop it
+        // if it does not fit completely.
+        var back = 0
+        while back < 3, end - back - 1 >= 0, bytes[end - back - 1] & 0xC0 == 0x80 { back += 1 }
+        let lead = end - back - 1
+        if lead >= 0 {
+            let b = bytes[lead]
+            let length = b < 0x80 ? 1 : (b >= 0xF0 ? 4 : (b >= 0xE0 ? 3 : (b >= 0xC0 ? 2 : 1)))
+            if length > back + 1 { end = lead }
+        }
+        return UnsafeBufferPointer(rebasing: bytes[0..<end])
+    }
 }
 
 enum CSVFormatDetector {
     static let delimiterCandidates: [UInt8] = [0x2C, 0x09, 0x3B, 0x7C] // , \t ; |
 
-    /// Picks the candidate that occurs most often outside quotes; ties go to the earlier
-    /// candidate, and a sample with none of them gives a comma.
-    static func detectDelimiter(in sample: UnsafeBufferPointer<UInt8>) -> UInt8 {
-        var counts = [Int](repeating: 0, count: delimiterCandidates.count)
-        var inQuotes = false
-        var i = 0
-        let n = sample.count
-        while i < n {
-            let b = sample[i]
-            if b == CSVByte.quote {
-                if inQuotes, i + 1 < n, sample[i + 1] == CSVByte.quote {
-                    i += 2
-                    continue
+    /// Picks the candidate that splits the sample's rows most consistently.
+    ///
+    /// For each candidate the sample is split into rows and fields with the normal quoting
+    /// rules. A candidate scores one point for every row with as many fields as the first
+    /// row, provided the first row has at least two. The highest score wins; ties go to
+    /// `preferred` (e.g. tab for a `.tsv` file), then to the earlier candidate. A sample that
+    /// no candidate splits gives `preferred`, or a comma.
+    static func detectDelimiter(
+        in sample: UnsafeBufferPointer<UInt8>, preferred: UInt8? = nil, maxRows: Int = 100
+    ) -> UInt8 {
+        var best: (score: Int, delimiter: UInt8)?
+        let order = preferred.map { p in [p] + delimiterCandidates.filter { $0 != p } } ?? delimiterCandidates
+        for candidate in order {
+            var rows: [Range<Int>] = []
+            var scanner = CSVRowBoundaryScanner(delimiter: candidate, startOffset: 0)
+            scanner.feed(sample, base: 0) { rows.append($0); return rows.count < maxRows }
+            if rows.isEmpty { scanner.finish(at: sample.count) { rows.append($0); return true } }
+            var expected = 0
+            var score = 0
+            for (i, r) in rows.enumerated() {
+                var fields = 0
+                CSVRowParser.parseRow(UnsafeBufferPointer(rebasing: sample[r]), delimiter: candidate) { _ in fields += 1 }
+                if i == 0 {
+                    guard fields >= 2 else { break }
+                    expected = fields
                 }
-                inQuotes.toggle()
-            } else if !inQuotes, let k = delimiterCandidates.firstIndex(of: b) {
-                counts[k] += 1
+                if fields == expected { score += 1 }
             }
-            i += 1
+            if score > 0, score > (best?.score ?? 0) { best = (score, candidate) }
         }
-        var best = 0
-        for k in 1..<counts.count where counts[k] > counts[best] { best = k }
-        return delimiterCandidates[best]
+        return best?.delimiter ?? preferred ?? delimiterCandidates[0]
     }
 
     enum ByteOrderMark: Equatable {

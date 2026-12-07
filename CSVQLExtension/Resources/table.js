@@ -18,6 +18,7 @@ var maxRows = 100000;
 var fileRows = 0;            // data rows indexed so far (all of them once complete)
 var indexComplete = false;
 var indexFraction = 0;
+var sourceChanged = false;   // the file could not be read to its end
 
 var viewId = 0;              // 0 = file order
 var viewCount = 0;           // rows in the current non-zero view
@@ -65,8 +66,9 @@ function initTable(cfg) {
 
 function csvIndexProgress(status) {
   var before = rowCount();
+  var wasComplete = indexComplete;
   applyStatus(status);
-  if (viewId === 0 && rowCount() !== before) render();
+  if (viewId === 0 && (rowCount() !== before || indexComplete !== wasComplete)) render();
   updateStatus();
 }
 
@@ -74,6 +76,7 @@ function applyStatus(status) {
   fileRows = status.rowCount;
   indexComplete = status.complete;
   indexFraction = status.fraction;
+  sourceChanged = !!status.changed;
 }
 
 // ─── Row source ─────────────────────────────────────────────────
@@ -201,6 +204,10 @@ function render() {
     }
   }
 
+  // Before the early return below: the empty state can change without the rows changing
+  // (e.g. when reading finishes and there are still no rows).
+  showEmptyMessage(n === 0 && !queryBusy && (viewId !== 0 || indexComplete));
+
   var key = viewId + ':' + start + ':' + end + ':' + missing;
   if (key === renderKey && !missing) return;
   renderKey = key;
@@ -223,7 +230,6 @@ function render() {
     html += '</tr>';
   }
   document.getElementById('csv-tbody').innerHTML = html;
-  showEmptyMessage(n === 0 && !queryBusy && (viewId !== 0 || indexComplete));
 
   if (!paintedReported && n > 0 && !missing) {
     paintedReported = true;
@@ -244,12 +250,14 @@ function onCellHover(e) {
 
 function showEmptyMessage(show) {
   var el = document.getElementById('empty-message');
-  if (show && !el) {
-    el = document.createElement('div');
-    el.id = 'empty-message';
-    el.textContent = filterText ? 'No matching rows' : 'No rows';
-    document.body.appendChild(el);
-  } else if (!show && el) {
+  if (show) {
+    if (!el) {
+      el = document.createElement('div');
+      el.id = 'empty-message';
+      document.body.appendChild(el);
+    }
+    el.textContent = filterText.trim() ? 'No matching rows' : 'No rows';
+  } else if (el) {
     el.remove();
   }
 }
@@ -311,7 +319,8 @@ function updateStatus() {
     var n = Math.min(fileRows, maxRows);
     parts.push(fmt(n) + (indexComplete ? '' : '+') + ' row' + (n !== 1 ? 's' : ''));
   }
-  if (!indexComplete) parts.push('reading ' + Math.floor(indexFraction * 100) + '%');
+  if (sourceChanged) parts.push('file changed while reading; reopen to refresh');
+  else if (!indexComplete) parts.push('reading ' + Math.floor(indexFraction * 100) + '%');
   parts.push(colCount + ' col' + (colCount !== 1 ? 's' : ''));
   el.textContent = parts.join(' · ');
 

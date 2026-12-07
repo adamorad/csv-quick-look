@@ -193,6 +193,84 @@ final class CSVDocumentTests: XCTestCase {
         XCTAssertNil(doc.makeView(filter: "a", sortColumn: nil, ascending: true, isCancelled: { true }))
     }
 
+    // MARK: Review findings (2026-12-07)
+
+    func testVeryLongFilterDoesNotExhaustTheStack() throws {
+        let long = String(repeating: "a", count: 200_000)
+        let doc = try document("h\n\(long)\nb\n")
+        XCTAssertEqual(doc.makeView(filter: long, sortColumn: nil, ascending: true)?.rowIDs, [0])
+    }
+
+    func testDelimiterDetectionUsesConsistentFieldCounts() throws {
+        // A long tab-separated row with many commas must not turn the file into one column.
+        let tsv = "name\tnote\nx\t" + String(repeating: "a", count: 2_100) + ",one,two,three,four\ny\tz\n"
+        XCTAssertEqual(try document(tsv).delimiter, 0x09)
+        XCTAssertEqual(try document(tsv).headers, ["name", "note"])
+        // Equally consistent candidates: the preferred one (from a .tsv name) wins the tie.
+        let ambiguous = "a,b\tc\n1,2\t3\n"
+        XCTAssertEqual(try document(ambiguous).delimiter, 0x2C)
+        let preferTab = try CSVDocument(source: CSVMemorySource(Array(ambiguous.utf8)), preferredDelimiter: 0x09)
+        XCTAssertEqual(preferTab.delimiter, 0x09)
+    }
+
+    func testFilterMatchesFieldsAsDisplayed() throws {
+        // `""` in a quoted field is one quote once unescaped.
+        let quoted = try document("a\n\"x\"\"y\"\nxy\n")
+        XCTAssertEqual(quoted.makeView(filter: "x\"y", sortColumn: nil, ascending: true)?.rowIDs, [0])
+        // "©" is 0xA9 in Windows-1252, which is also the second byte of UTF-8 "é" (C3 A9).
+        let utf8 = try document("a\ncafé\n")
+        XCTAssertEqual(utf8.makeView(filter: "©", sortColumn: nil, ascending: true)?.rowIDs, [])
+        // A Windows-1252 field is still found by its characters.
+        let cp1252: [UInt8] = Array("a\ncaf".utf8) + [0xE9] + Array("\n(c) ".utf8) + [0xA9] + Array("\n".utf8)
+        let legacy = try document(cp1252)
+        XCTAssertEqual(legacy.makeView(filter: "É", sortColumn: nil, ascending: true)?.rowIDs, [0])
+        XCTAssertEqual(legacy.makeView(filter: "©", sortColumn: nil, ascending: true)?.rowIDs, [1])
+    }
+
+    func testConcurrentIndexingIsSerialized() throws {
+        var csv = "a,b\n"
+        for i in 0..<2_000 { csv += "\(i),x\n" }
+        let source = SlowSource(Array(csv.utf8))
+        let doc = try CSVDocument(source: source, checkpointStride: 8, indexChunkSize: 1_000)
+        DispatchQueue.concurrentPerform(iterations: 4) { _ in doc.buildIndex() }
+        let status = doc.indexStatus
+        XCTAssertEqual(status.bytesScanned, csv.utf8.count)
+        XCTAssertEqual(status.rowCount, 2_000)
+        XCTAssertEqual(doc.rows(1_999..<2_000), [["1999", "x"]])
+    }
+
+    func testCancelledQueryReadsNothing() throws {
+        let source = CountingSource(Array("a\n1\n2\n".utf8))
+        let doc = try CSVDocument(source: source)
+        source.reads = 0
+        XCTAssertNil(doc.makeView(filter: "1", sortColumn: 0, ascending: true, isCancelled: { true }))
+        XCTAssertEqual(source.reads, 0)
+    }
+
+    func testVeryLongRowsAreReadInBoundedPieces() throws {
+        let big = String(repeating: "x", count: 3 << 20)
+        let source = CountingSource(Array("a,b\n\(big),tail\nshort,row\n".utf8))
+        let doc = try CSVDocument(source: source, maxCellLength: 10)
+        doc.buildIndex()
+        let view = try XCTUnwrap(doc.makeView(filter: "tail", sortColumn: nil, ascending: true))
+        source.largestRead = 0
+        XCTAssertEqual(doc.rows(0..<2), [["xxxxxxxxxx…", "…"], ["short", "row"]])
+        XCTAssertEqual(doc.rows(in: view, 0..<1), [["xxxxxxxxxx…", "…"]])
+        XCTAssertLessThanOrEqual(source.largestRead, CSVDocument.maxDisplayRowBytes)
+        // A long cell cut between the bytes of a character keeps valid text.
+        let emoji = try document("a\na" + String(repeating: "😀", count: 10) + "\n", maxCell: 3)
+        XCTAssertEqual(allRows(emoji), [["a😀😀…"]])
+    }
+
+    func testShrunkFileIsReportedNotTreatedAsTheEnd() throws {
+        let source = CountingSource(Array("a,b\n1,2\n3,4\n".utf8))
+        let doc = try CSVDocument(source: source)
+        source.truncate(to: 6)
+        doc.buildIndex()
+        XCTAssertTrue(doc.indexStatus.sourceChanged)
+        XCTAssertTrue(doc.indexStatus.isComplete)
+    }
+
     // MARK: Agreement with the original parser
 
     /// On LF-only input the new parser must agree with the original String-based one.
@@ -219,6 +297,39 @@ final class CSVDocumentTests: XCTestCase {
             XCTAssertEqual(doc.headers, legacy.headers, "round \(round): \(csv.debugDescription)")
             XCTAssertEqual(allRows(doc), legacy.rows, "round \(round): \(csv.debugDescription)")
         }
+    }
+}
+
+/// In-memory source that records its reads and can pretend the file shrank.
+final class CountingSource: CSVByteSource {
+    private var bytes: [UInt8]
+    let size: Int
+    var reads = 0
+    var largestRead = 0
+    init(_ bytes: [UInt8]) {
+        self.bytes = bytes
+        size = bytes.count
+    }
+    func truncate(to n: Int) { bytes = Array(bytes.prefix(n)) }
+    func read(offset: Int, count: Int) -> [UInt8] {
+        reads += 1
+        let lo = max(0, min(offset, bytes.count))
+        let hi = max(lo, min(offset + count, bytes.count))
+        largestRead = max(largestRead, hi - lo)
+        return Array(bytes[lo..<hi])
+    }
+}
+
+/// In-memory source whose reads are slow, so that concurrent callers overlap.
+final class SlowSource: CSVByteSource {
+    private let bytes: [UInt8]
+    var size: Int { bytes.count }
+    init(_ bytes: [UInt8]) { self.bytes = bytes }
+    func read(offset: Int, count: Int) -> [UInt8] {
+        usleep(200)
+        let lo = max(0, min(offset, bytes.count))
+        let hi = max(lo, min(offset + count, bytes.count))
+        return Array(bytes[lo..<hi])
     }
 }
 
