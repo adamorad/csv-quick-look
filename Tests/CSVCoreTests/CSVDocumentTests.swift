@@ -355,6 +355,59 @@ final class CSVDocumentTests: XCTestCase {
         XCTAssertTrue(doc.indexStatus.sourceChanged)
     }
 
+    // MARK: Review findings, round 4 (2026-12-07)
+
+    func testEveryShortReadIsReported() throws {
+        // Paging that stops before the short chunk is used still notices it.
+        let paging = CountingSource(Array("a,b\nx,2\nx,4\n".utf8))
+        let pagedDoc = try CSVDocument(source: paging)
+        pagedDoc.buildIndex()
+        paging.truncate(to: 10)
+        XCTAssertEqual(pagedDoc.rows(0..<1), [["x", "2"]])
+        XCTAssertTrue(pagedDoc.indexStatus.sourceChanged)
+        // So does a query that finds nothing.
+        let query = CountingSource(Array("a,b\nx,2\nx,4\n".utf8))
+        let queryDoc = try CSVDocument(source: query)
+        query.truncate(to: 10)
+        XCTAssertEqual(queryDoc.makeView(filter: "4", sortColumn: nil, ascending: true)?.rowIDs, [])
+        XCTAssertTrue(queryDoc.indexStatus.sourceChanged)
+    }
+
+    func testRowsCutOffByAShrinkAreLeftOut() throws {
+        let source = CountingSource(Array("a,b\nx,2\nx,4\n".utf8))
+        let doc = try CSVDocument(source: source)
+        doc.buildIndex()
+        source.truncate(to: 9, afterReads: 1) // after rowRanges, before the rows are read
+        XCTAssertEqual(doc.rows(0..<2), [["x", "2"]])
+        XCTAssertTrue(doc.indexStatus.sourceChanged)
+    }
+
+    func testRowCutKeepsBytesThatAreNotAValidUTF8Character() throws {
+        let cap = CSVDocument.maxDisplayRowBytes
+        // C0 A1 looks like a lead and a continuation byte but is not valid UTF-8 ("À¡" in Windows-1252).
+        let bytes: [UInt8] = Array("a,b,c\n".utf8) + Array(repeating: 0x78, count: cap - 2) + [0x2C, 0xC0, 0xA1]
+            + Array("X,tail\n".utf8)
+        XCTAssertEqual(try document(bytes, maxCell: 10).rows(0..<1), [["xxxxxxxxxx…", "À…", "…"]])
+    }
+
+    func testSlowSearchCanBeCancelled() throws {
+        // A long needle that almost matches everywhere makes each match attempt expensive.
+        let needle = String(repeating: "a", count: 16_000) + "b"
+        let row = String(repeating: "a", count: 40_000)
+        let doc = try document("h\n\(row)\n\(row)\n\(row)\n")
+        // makeView checks on entry, before reading and before the first row; the fourth
+        // check can only come from inside the match. Uncancelled, this search takes about
+        // 18 s even in an optimized build.
+        var calls = 0
+        let started = Date()
+        let view = doc.makeView(filter: needle, sortColumn: nil, ascending: true, isCancelled: {
+            calls += 1
+            return calls > 3
+        })
+        XCTAssertNil(view)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 2)
+    }
+
     // MARK: Agreement with the original parser
 
     /// On LF-only input the new parser must agree with the original String-based one.
@@ -394,8 +447,15 @@ final class CountingSource: CSVByteSource {
         self.bytes = bytes
         size = bytes.count
     }
+    private var pendingTruncation: (length: Int, afterReads: Int)?
     func truncate(to n: Int) { bytes = Array(bytes.prefix(n)) }
+    /// Truncates once `afterReads` more reads have completed.
+    func truncate(to n: Int, afterReads: Int) { pendingTruncation = (n, reads + afterReads) }
     func read(offset: Int, count: Int) -> [UInt8] {
+        if let t = pendingTruncation, reads >= t.afterReads {
+            truncate(to: t.length)
+            pendingTruncation = nil
+        }
         reads += 1
         let lo = max(0, min(offset, bytes.count))
         let hi = max(lo, min(offset + count, bytes.count))

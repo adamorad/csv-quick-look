@@ -187,8 +187,8 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                 } else {
                     result["rows"] = document.rows(start..<min(start + count, maxRows))
                 }
-                let status = document.indexStatus
-                if status.sourceChanged { result["status"] = Self.statusObject(status) }
+                // Only the flag: a full status here could be older than progress already sent.
+                if document.indexStatus.sourceChanged { result["changed"] = true }
                 DispatchQueue.main.async { reply(result, nil) }
             }
 
@@ -223,7 +223,9 @@ class PreviewViewController: NSViewController, QLPreviewingController {
                     let id = self.nextViewID
                     self.nextViewID += 1
                     self.views = [id: view]
-                    reply(["view": id, "count": view.count], nil)
+                    var result: [String: Any] = ["view": id, "count": view.count]
+                    if document.indexStatus.sourceChanged { result["changed"] = true }
+                    reply(result, nil)
                 }
             }
 

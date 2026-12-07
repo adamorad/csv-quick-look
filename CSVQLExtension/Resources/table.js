@@ -72,11 +72,19 @@ function csvIndexProgress(status) {
   updateStatus();
 }
 
+// The file could not be read in full (it shrank): rows still missing will not arrive.
+function noteSourceChanged() {
+  if (sourceChanged) return;
+  sourceChanged = true;
+  renderKey = '';
+  updateStatus();
+}
+
 function applyStatus(status) {
   fileRows = status.rowCount;
   indexComplete = status.complete;
   indexFraction = status.fraction;
-  sourceChanged = !!status.changed;
+  if (status.changed) noteSourceChanged();
 }
 
 // ─── Row source ─────────────────────────────────────────────────
@@ -114,7 +122,7 @@ function requestPage(page) {
   }).then(function(reply) {
     inFlight.delete(key);
     if (!reply || reply.stale) return;
-    if (reply.status) { applyStatus(reply.status); updateStatus(); } // e.g. the file shrank
+    if (reply.changed) noteSourceChanged();
     storePage(reply.view, page, reply.rows, reply.ids || null, knownRows);
     if (reply.view === viewId) render();
   }, function() {
@@ -195,7 +203,7 @@ function render() {
     if (entry) {
       storePage(viewId, pg, entry.rows, entry.ids, entry.fetchedAt); // mark as recently used
       // A page fetched while the index was shorter may lack rows indexed since.
-      if (entry.rows.length < Math.min(pageSize, n - pg * pageSize)) {
+      if (entry.rows.length < Math.min(pageSize, n - pg * pageSize) && !sourceChanged) {
         missing = true;
         if (viewId === 0 && fileRows > entry.fetchedAt) requestPage(pg);
       }
@@ -216,6 +224,11 @@ function render() {
   var html = '';
   for (var i = start; i < end; i++) {
     var row = getRow(i);
+    if (!row && sourceChanged && cache.has(cacheKey(viewId, Math.floor(i / pageSize)))) {
+      // Its page arrived without it: the row is gone from the file.
+      html += '<tr class="unavailable"><td class="row-num-col"></td><td colspan="' + colCount + '">(no longer in the file)</td></tr>';
+      continue;
+    }
     if (!row) {
       html += '<tr class="loading"><td class="row-num-col"></td>';
       for (var c = 0; c < colCount; c++) html += '<td></td>';
@@ -296,6 +309,7 @@ function runQuery(label) {
     op: 'query', filter: filterText, sortColumn: sortColIndex, ascending: sortAsc
   }).then(function(reply) {
     if (seq !== querySeq || !reply || reply.cancelled) return;
+    if (reply.changed) sourceChanged = true;
     queryBusy = '';
     viewId = reply.view;
     viewCount = reply.count || 0;

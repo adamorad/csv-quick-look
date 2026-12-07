@@ -253,8 +253,9 @@ enum CSVTextDecoder {
 
     /// Where to cut `bytes` at or before `end` without splitting a UTF-8 character.
     ///
-    /// The bytes after `end` decide: the last character is only moved out if they continue
-    /// it as UTF-8. A byte such as Windows-1252 "é" (E9) followed by ASCII is kept.
+    /// The bytes after `end` decide: the last character is only moved out if, together with
+    /// them, it is a valid UTF-8 character. A byte such as Windows-1252 "é" (E9) followed by
+    /// ASCII, or "À" (C0) followed by "¡" (A1), is kept.
     static func cutPoint(_ bytes: UnsafeBufferPointer<UInt8>, at end: Int) -> Int {
         guard end > 0, end < bytes.count else { return min(max(end, 0), bytes.count) }
         var back = 0
@@ -264,10 +265,11 @@ enum CSVTextDecoder {
         let b = bytes[lead]
         let length = b >= 0xF0 ? 4 : (b >= 0xE0 ? 3 : (b >= 0xC0 ? 2 : 1))
         guard length > back + 1 else { return end }
-        // The character would need `missing` more bytes; are they there and continuation bytes?
-        let missing = length - back - 1
-        let continues = (end..<min(bytes.count, end + missing)).allSatisfy { bytes[$0] & 0xC0 == 0x80 }
-        return continues ? lead : end
+        // Move the cut only if the bytes from `lead` form one valid UTF-8 character that
+        // continues past `end`; anything else is not UTF-8 there and stays.
+        guard lead + length <= bytes.count else { return end }
+        let character = UnsafeBufferPointer(rebasing: bytes[lead..<(lead + length)])
+        return String(bytes: character, encoding: .utf8) != nil ? lead : end
     }
 }
 

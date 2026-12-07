@@ -274,6 +274,8 @@ html, body {
   background: color-mix(in srgb, var(--bg-row-odd) 85%, var(--text-dim) 15%);
 }
 
+#csv-tbody tr.unavailable td:not(.row-num-col) { color: var(--text-dim); font-style: italic; }
+
 /* ─── Spacers for virtual scroll ──────────────────────────────── */
 #top-spacer, #bottom-spacer {
   width: 100%;
