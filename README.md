@@ -2,145 +2,94 @@
 
 # CSV Quick Look
 
-**A macOS QuickLook extension that turns CSV files into a proper spreadsheet preview**
+**Select a CSV or TSV file in Finder, press Space, and get a table you can sort and search.**
 
-![macOS](https://img.shields.io/badge/macOS-12%2B-black?logo=apple&logoColor=white)
-![Swift](https://img.shields.io/badge/Swift-5.9-orange?logo=swift&logoColor=white)
-![License](https://img.shields.io/badge/license-MIT-blue)
+Free and open source, for macOS 12 and later.
 
-![demo](screenshots/demo.gif)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/table-dark.png">
+  <img alt="An orders CSV shown as a table with column headers, row numbers, a filter box and a row count" src="screenshots/table-light.png" width="860">
+</picture>
 
 </div>
 
----
+> [!WARNING]
+> **The current download (1.0.2) does not work.** It is missing the files that draw the table and it is not notarized by Apple, so macOS may block it or keep showing its own preview. Building from source has the same missing files. Files with Windows-style line endings are also read incorrectly. Details are in [#2](https://github.com/adamorad/csv-quick-look/issues/2). To hear about the next version, choose **Watch > Custom > Releases** at the top of this page.
 
-macOS ships with a plain-text preview for `.csv` files. CSV Quick Look replaces it with a spreadsheet-style view that handles files with hundreds of thousands of rows without breaking a sweat — just press **Space** in Finder.
+## Why use it
 
-## Features
+| | macOS on its own | CSV Quick Look |
+|---|---|---|
+| CSV files | Basic table | Table with fixed headers and row numbers |
+| TSV files | Plain text | The same table |
+| Sort by a column | No | Click a header |
+| Search the rows | No | Type in the filter box |
+| Row and column count | No | Always shown |
 
-- **Instant preview** — press Space on any `.csv` or `.tsv` file in Finder
-- **Virtual scroll** — only visible rows are in the DOM; handles 500k+ row files smoothly
-- **Column sort** — click any header to sort ascending/descending (numeric-aware)
-- **Row filter** — live search across all columns, Escape to clear
+Type to filter, then click a header to sort what is left:
 
-  ![filter + sort](screenshots/preview-filter.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="screenshots/filter-dark.png">
+  <img alt="The same file filtered to rows containing lamp and sorted by total, highest first" src="screenshots/filter-light.png" width="860">
+</picture>
 
-- **Auto-detect delimiter** — comma, tab, semicolon, or pipe, chosen automatically
-- **Encoding support** — UTF-8, UTF-8 BOM, UTF-16 LE/BE, Windows-1252, Latin-1
-- **Dark mode** — follows the system appearance automatically
+It also:
 
-  ![dark mode](screenshots/preview-dark.png)
-
-- **Row numbers** — always visible as a sticky left column
-- **Truncation notice** — shown when the file exceeds the configured row limit
-
-## Requirements
-
-| | |
-|---|---|
-| macOS | 12 Monterey or later |
-| Xcode | 15 or later (to build from source) |
-
-No dependencies. No network access. Fully sandboxed.
+- shows up to 500,000 rows, drawing only the ones on screen
+- works out whether the file uses commas, tabs, semicolons or pipes
+- reads UTF-8, UTF-16, Windows-1252 and Latin-1 files
+- follows your light or dark appearance
+- makes no network requests, so your files stay on your Mac
 
 ## Install
 
-### Homebrew (recommended)
+**1. Install it with [Homebrew](https://brew.sh)**
 
 ```bash
 brew install --cask adamorad/tap/csv-quick-look
 ```
 
-Then enable the extension:
+Or download the zip from the [latest release](https://github.com/adamorad/csv-quick-look/releases/latest) and move the app to Applications.
 
-**System Settings → Privacy & Security → Extensions → Quick Look → enable CSV Quick Look**
+**2. Open CSV Quick Look once**, so macOS finds the extension.
 
-> On macOS 12–13: System Preferences → Extensions → Quick Look.
+**3. Turn the extension on**
 
----
+| Your macOS | Where to find it |
+|---|---|
+| 15 or later | System Settings > General > Login Items & Extensions > Quick Look |
+| 13 and 14 | System Settings > Privacy & Security > Extensions > Quick Look |
+| 12 | System Preferences > Extensions > Quick Look |
 
-### Build from source
+**4. Select a file in Finder and press Space.**
 
-If you prefer to build yourself (e.g. to customise the bundle ID):
+## Settings
 
-**1. Clone**
+Open the CSV Quick Look app to change these:
+
+| Setting | Default | What it does |
+|---|---|---|
+| Auto-detect delimiter | On | Finds the separator for you. When off, it uses commas. |
+| Max rows to display | 100,000 | From 1,000 to 500,000. Higher numbers use more memory. |
+
+## Build from source
+
+You need Xcode 15 or later. There are no other dependencies.
 
 ```bash
 git clone https://github.com/adamorad/csv-quick-look.git
 cd csv-quick-look
-```
-
-**2. Update the bundle ID** *(optional)*
-
-In `project.yml`, change the `bundleIdPrefix` to your own reverse-domain:
-
-```yaml
-options:
-  bundleIdPrefix: com.yourname   # ← change this
-```
-
-**3. Open in Xcode and run**
-
-```bash
 open CSVQuickLook.xcodeproj
 ```
 
-Select the **CSVQuickLook** scheme → **My Mac** → **⌘R**. The app installs the extension on launch.
+Choose the **CSVQuickLook** scheme and **My Mac**, then press **Cmd R**.
 
-**4. Enable the extension** as above.
-
-## Settings
-
-Launch **CSV Quick Look.app** at any time to adjust:
-
-| Setting | Default | Description |
-|---|---|---|
-| Auto-detect delimiter | On | Detects comma, tab, semicolon, or pipe. When off, comma is used. |
-| Max rows to display | 100,000 | Upper limit for the preview. Higher values use more memory. |
-
-## How it works
-
-The extension is a standard `QLPreviewingController` backed by a `WKWebView`:
-
-1. **Swift** reads the file, detects encoding and delimiter, parses the CSV on a background thread.
-2. It loads a local `preview.html` into the web view.
-3. Once the page is ready, it calls `initTable(headers, rows, …)` via JS injection.
-4. **JavaScript** builds a virtual-scroll table — only rows in the viewport touch the DOM.
-
-## Project structure
-
-```
-csv-quick-look/
-├── Shared/
-│   └── CSVParser.swift               # Encoding detection, delimiter sniff, RFC 4180 parser
-├── CSVQuickLook/
-│   ├── App.swift                     # SwiftUI app entry point
-│   └── ContentView.swift             # Settings UI
-├── CSVQLExtension/
-│   ├── PreviewViewController.swift   # QLPreviewingController + WKWebView bridge
-│   └── Resources/
-│       ├── preview.html              # Page shell
-│       ├── style.css                 # Light + dark themes
-│       └── table.js                  # Virtual scroll, sort, filter
-└── project.yml                       # XcodeGen spec
-```
+Swift reads and parses the file (`Shared/CSVParser.swift`), and a small local web page draws the table (`CSVQLExtension/Resources/`). You can work on that page without rebuilding the app.
 
 ## Contributing
 
-Pull requests are welcome. Open an issue first for significant changes.
-
-The JS/CSS frontend can be iterated without rebuilding the Swift target — edit the files in `CSVQLExtension/Resources/` and reload the QuickLook preview.
-
-## Star history
-
-<a href="https://star-history.com/#adamorad/csv-quick-look&Date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=adamorad/csv-quick-look&type=Date&theme=dark" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=adamorad/csv-quick-look&type=Date" />
-    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=adamorad/csv-quick-look&type=Date" />
-  </picture>
-</a>
+Bug reports and pull requests are welcome. For a bigger change, please open an issue first. See the [changelog](CHANGELOG.md) for what changed in each version.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[MIT](LICENSE)
